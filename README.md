@@ -75,24 +75,38 @@ Requires Rust 1.95 or newer.
 Build a structural model, run a static solve, and check concrete or steel members with a JSON design pack:
 
 ```rust
-use femr::core::{BoundaryCondition, LoadCase, Material, Node, Section, StructuralModel};
-use femr::solver::{CpuRuntime, solve_static};
+use femr::core::{
+    BeamSection, DofMask, Element, ElementId, ElementKind, LoadCase, LoadCaseId, Material,
+    MaterialId, NodalLoad, Node, NodeId, Section, SectionId, StructuralModel,
+};
+use femr::solver::{SolverConfig, solve_static_cpu};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut model = StructuralModel::new();
-    let n0 = model.add_node(Node::new([0.0, 0.0, 0.0], BoundaryCondition::fixed()));
-    let n1 = model.add_node(Node::new([4.0, 0.0, 0.0], BoundaryCondition::free()));
+    model.add_material(Material::steel_s355(MaterialId(1)))?;
+    let sec = BeamSection::rectangular(0.25, 0.40)?;
+    model.add_section(Section::beam(SectionId(1), "Rect250x400", sec)?)?;
+    model.add_node(Node::with_restraint(NodeId(1), [0.0, 0.0, 0.0], DofMask::fixed()))?;
+    model.add_node(Node::new(NodeId(2), [4.0, 0.0, 0.0]))?;
+    model.add_element(Element::new(
+        ElementId(1),
+        ElementKind::Beam2 {
+            nodes: [NodeId(1), NodeId(2)],
+            section: SectionId(1),
+            material: MaterialId(1),
+            ref_vector: None,
+            timoshenko: true,
+        },
+    ))?;
 
-    let steel = model.add_material(Material::steel_s355());
-    let section = model.add_section(Section::rectangular(0.25, 0.40));
-    model.add_beam(n0, n1, steel, section)?;
+    let mut lc = LoadCase::new(LoadCaseId(1), "Dead");
+    lc.nodal_loads.push(NodalLoad {
+        node: NodeId(2),
+        forces_nm: [0.0, 0.0, -10_000.0, 0.0, 0.0, 0.0],
+    });
 
-    let mut lc = LoadCase::new("dead");
-    lc.add_nodal_force(n1, [0.0, 0.0, -10_000.0, 0.0, 0.0, 0.0]);
-    let case_id = model.add_load_case(lc);
-
-    let solution = solve_static::<CpuRuntime>(&model, case_id)?;
-    println!("tip vertical displacement: {:.6} m", solution.displacement(n1)?[2]);
+    let sol = solve_static_cpu(&model, &lc, &SolverConfig::default())?;
+    println!("tip vertical displacement: {:.6} m", sol.displacement(NodeId(2))?[2]);
     Ok(())
 }
 ```

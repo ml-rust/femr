@@ -31,6 +31,9 @@ jobs:
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Run clippy (no default features)
+        run: cargo clippy --workspace --no-default-features -- -D warnings
+
       - name: Build docs
         run: cargo doc --workspace --no-deps
         env:
