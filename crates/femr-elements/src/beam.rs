@@ -8,9 +8,9 @@
 use femr_core::{BeamSection, FemrError, Material, MaterialKind};
 
 use crate::math::{
-    check_coords_finite, check_finite, check_non_negative, check_positive, cross3, norm3,
-    normalize3, rotate_block_diagonal, rotate_vec_blocks, sub3, symmetrize, GEOM_LEN_TOL,
-    GEOM_SIN_TOL,
+    GEOM_LEN_TOL, GEOM_SIN_TOL, check_coords_finite, check_finite, check_non_negative,
+    check_positive, cross3, norm3, normalize3, rotate_block_diagonal, rotate_vec_blocks, sub3,
+    symmetrize,
 };
 
 const XY_DOFS: [usize; 4] = [1, 5, 7, 11];

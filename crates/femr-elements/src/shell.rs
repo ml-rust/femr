@@ -9,8 +9,9 @@
 use femr_core::{FemrError, Material, MaterialKind, ShellSection};
 
 use crate::math::{
-    check_coords_finite, check_non_negative, cross3, dot3, gauss_points_2, norm3, normalize3,
-    rotate_block_diagonal, sub3, symmetrize, symmetrize_from_upper, GEOM_LEN_TOL, GEOM_SIN_TOL,
+    GEOM_LEN_TOL, GEOM_SIN_TOL, check_coords_finite, check_non_negative, cross3, dot3,
+    gauss_points_2, norm3, normalize3, rotate_block_diagonal, sub3, symmetrize,
+    symmetrize_from_upper,
 };
 
 const SHEAR_CORRECTION: f64 = 5.0 / 6.0;

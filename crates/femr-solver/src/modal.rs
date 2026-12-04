@@ -1,0 +1,508 @@
+//! Generalized eigenproblem modal solver (`K_ff phi = omega^2 M_ff phi`) on `numr::Runtime`.
+
+use std::collections::BTreeMap;
+use std::f64::consts::PI;
+
+use femr_core::{FemrError, NodeId, StructuralModel};
+use numr::algorithm::linalg::LinearAlgebraAlgorithms;
+use numr::dtype::DType;
+use numr::ops::{BinaryOps, MatmulOps, ScalarOps, TensorOps};
+use numr::runtime::cpu::{CpuDevice, CpuRuntime};
+use numr::runtime::{Runtime, RuntimeClient};
+use numr::tensor::Tensor;
+
+use crate::assembly::{GlobalDofMap, MassFormulation, assemble_mass, assemble_stiffness};
+use crate::tensor_bridge::{
+    check_all_finite, check_float_dtype, map_numr_err, tensor_from_f64, tensor_to_f64,
+};
+
+/// Configuration for generalized modal eigenvalue analysis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModalConfig {
+    /// Floating-point precision on `numr::Runtime` (`DType::F64` or `DType::F32`).
+    pub dtype: DType,
+    /// Maximum number of lowest positive-frequency modes to return (`>= 1`).
+    pub num_modes: usize,
+    /// Mass matrix discretization formulation.
+    pub mass_formulation: MassFormulation,
+}
+
+impl Default for ModalConfig {
+    fn default() -> Self {
+        Self {
+            dtype: DType::F64,
+            num_modes: 6,
+            mass_formulation: MassFormulation::Consistent,
+        }
+    }
+}
+
+/// Single structural natural vibration mode shape and frequency metrics.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModeShape {
+    /// Zero-based index of the mode in ascending frequency order.
+    pub mode_index: usize,
+    /// Natural frequency `f = omega / (2 pi)` in Hz.
+    pub frequency_hz: f64,
+    /// Natural vibration period `T = 1 / f` in seconds.
+    pub period_s: f64,
+    /// Circular natural frequency `omega = sqrt(lambda)` in rad/s.
+    pub omega_rad_s: f64,
+    /// Mass-normalized mode shape (`phi^T M phi = 1.0`) keyed by [`NodeId`].
+    pub displacements: BTreeMap<NodeId, [f64; 6]>,
+}
+
+/// Collection of structural vibration modes sorted ascending by natural frequency.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModalSolution {
+    /// Vibration modes ordered from lowest to highest [`ModeShape::frequency_hz`].
+    pub modes: Vec<ModeShape>,
+}
+
+/// Solves the generalized symmetric eigenproblem `K_ff phi = omega^2 M_ff phi` on `client`
+/// using Cholesky reduction `M = L L^T`, symmetric Jacobi decomposition on `L^{-1} K L^{-T}`,
+/// backward triangular recovery `phi = L^{-T} y`, and mass-normalization `phi^T M_ff phi = 1.0`.
+pub fn solve_modal<R>(
+    client: &R::Client,
+    model: &StructuralModel,
+    config: &ModalConfig,
+) -> Result<ModalSolution, FemrError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R>,
+{
+    check_float_dtype::<R>(config.dtype)?;
+    if config.num_modes == 0 {
+        return Err(FemrError::InvalidParameter(
+            "modal num_modes must be >= 1".to_string(),
+        ));
+    }
+    model.validate()?;
+    if model.elements.is_empty() {
+        return Err(FemrError::InvalidParameter(
+            "structural model contains no elements".to_string(),
+        ));
+    }
+
+    let dof_map = GlobalDofMap::from_model(model)?;
+    let free = dof_map.free_dofs();
+    let n_free = free.len();
+    if n_free == 0 {
+        return Err(FemrError::InvalidParameter(
+            "structural model has zero free degrees of freedom".to_string(),
+        ));
+    }
+
+    let k_global = assemble_stiffness(model, &dof_map)?;
+    let m_global = assemble_mass(model, &dof_map, config.mass_formulation)?;
+    let k_ff = dof_map.extract_submatrix(&k_global, free, free)?;
+    let m_ff = dof_map.extract_submatrix(&m_global, free, free)?;
+
+    let (m_idx, s_idx) = partition_mass_dofs(&m_ff, n_free)?;
+    let n_m = m_idx.len();
+    let device = client.device();
+
+    let (k_red_t, m_red_t, cond_t) = if s_idx.is_empty() {
+        let k_t = tensor_from_f64::<R>(&k_ff, &[n_free, n_free], config.dtype, device)?;
+        let m_t = tensor_from_f64::<R>(&m_ff, &[n_free, n_free], config.dtype, device)?;
+        (k_t, m_t, None)
+    } else {
+        condense_massless_dofs::<R>(client, &k_ff, &m_ff, n_free, &m_idx, &s_idx, config.dtype)?
+    };
+
+    let chol = client
+        .cholesky_decompose(&m_red_t.contiguous().map_err(map_numr_err)?)
+        .map_err(map_numr_err)?;
+    let l = chol.l.contiguous().map_err(map_numr_err)?;
+
+    let x = client
+        .solve_triangular_lower(&l, &k_red_t.contiguous().map_err(map_numr_err)?, false)
+        .map_err(map_numr_err)?;
+    let x_t = x
+        .t()
+        .map_err(map_numr_err)?
+        .contiguous()
+        .map_err(map_numr_err)?;
+    let z = client
+        .solve_triangular_lower(&l, &x_t, false)
+        .map_err(map_numr_err)?;
+    let a = z
+        .t()
+        .map_err(map_numr_err)?
+        .contiguous()
+        .map_err(map_numr_err)?;
+    let a_t = a
+        .t()
+        .map_err(map_numr_err)?
+        .contiguous()
+        .map_err(map_numr_err)?;
+    let a_sym = client
+        .mul_scalar(&client.add(&a, &a_t).map_err(map_numr_err)?, 0.5)
+        .map_err(map_numr_err)?;
+
+    let a_vals = tensor_to_f64(&a_sym)?;
+    check_all_finite(&a_vals, "reduced modal matrix")?;
+    let scale = a_vals.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+    if scale <= 0.0 {
+        return Err(FemrError::InvalidParameter(
+            "reduced stiffness matrix has zero norm; check structural boundary conditions"
+                .to_string(),
+        ));
+    }
+
+    let a_scaled = client
+        .div_scalar(&a_sym.contiguous().map_err(map_numr_err)?, scale)
+        .map_err(map_numr_err)?;
+    let eig = client
+        .eig_decompose_symmetric(&a_scaled.contiguous().map_err(map_numr_err)?)
+        .map_err(map_numr_err)?;
+
+    let u_upper = l
+        .t()
+        .map_err(map_numr_err)?
+        .contiguous()
+        .map_err(map_numr_err)?;
+    let phi_m_t = client
+        .solve_triangular_upper(
+            &u_upper,
+            &eig.eigenvectors.contiguous().map_err(map_numr_err)?,
+        )
+        .map_err(map_numr_err)?;
+
+    let eig_vals_scaled = tensor_to_f64(&eig.eigenvalues)?;
+    check_all_finite(&eig_vals_scaled, "modal eigenvalues")?;
+    let phi_m_data = tensor_to_f64(&phi_m_t)?;
+    check_all_finite(&phi_m_data, "modal eigenvectors")?;
+
+    let phi_s_data = match cond_t {
+        Some(cond) => {
+            let phi_s_t = client
+                .matmul(&cond, &phi_m_t.contiguous().map_err(map_numr_err)?)
+                .map_err(map_numr_err)?;
+            let vec = tensor_to_f64(&phi_s_t)?;
+            check_all_finite(&vec, "condensed eigenvectors")?;
+            Some(vec)
+        }
+        None => None,
+    };
+
+    let mut positive_pairs: Vec<(usize, f64)> = eig_vals_scaled
+        .iter()
+        .enumerate()
+        .filter_map(|(col, &val)| {
+            let lambda = val * scale;
+            if lambda > 0.0 && lambda.is_finite() {
+                Some((col, lambda))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    if positive_pairs.is_empty() {
+        return Err(FemrError::InvalidParameter(
+            "modal analysis found no positive eigenvalues; verify structural supports".to_string(),
+        ));
+    }
+
+    positive_pairs.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let keep = positive_pairs.len().min(config.num_modes);
+
+    let zeros_c = vec![0.0_f64; dof_map.n_constrained()];
+    let mut modes = Vec::with_capacity(keep);
+
+    for (mode_index, &(col_idx, lambda)) in positive_pairs.iter().take(keep).enumerate() {
+        let mut phi_free = vec![0.0_f64; n_free];
+        for (row, &free_idx) in m_idx.iter().enumerate() {
+            phi_free[free_idx] = phi_m_data[row * n_m + col_idx];
+        }
+        if let Some(ref s_data) = phi_s_data {
+            for (row, &free_idx) in s_idx.iter().enumerate() {
+                phi_free[free_idx] = s_data[row * n_m + col_idx];
+            }
+        }
+
+        let gen_mass = quadratic_form(&m_ff, &phi_free, n_free);
+        if !(gen_mass.is_finite() && gen_mass > 0.0) {
+            return Err(FemrError::InvalidParameter(format!(
+                "mode {mode_index} has non-positive generalized mass ({gen_mass})"
+            )));
+        }
+        let inv_sqrt_m = gen_mass.sqrt().recip();
+        for val in &mut phi_free {
+            *val *= inv_sqrt_m;
+        }
+
+        let full_phi = dof_map.assemble_full_displacements(&phi_free, &zeros_c)?;
+        let displacements = dof_map.vector_to_node_map(&full_phi);
+
+        let omega_rad_s = lambda.sqrt();
+        let frequency_hz = omega_rad_s / (2.0 * PI);
+        let period_s = 1.0 / frequency_hz;
+
+        modes.push(ModeShape {
+            mode_index,
+            frequency_hz,
+            period_s,
+            omega_rad_s,
+            displacements,
+        });
+    }
+
+    Ok(ModalSolution { modes })
+}
+
+/// Convenience wrapper running [`solve_modal`] on the default [`CpuRuntime`] client.
+pub fn solve_modal_cpu(
+    model: &StructuralModel,
+    config: &ModalConfig,
+) -> Result<ModalSolution, FemrError> {
+    let device = CpuDevice::new();
+    let client = CpuRuntime::default_client(&device);
+    solve_modal::<CpuRuntime>(&client, model, config)
+}
+
+fn partition_mass_dofs(m_ff: &[f64], n_free: usize) -> Result<(Vec<usize>, Vec<usize>), FemrError> {
+    let mut m_idx = Vec::with_capacity(n_free);
+    let mut s_idx = Vec::new();
+    for i in 0..n_free {
+        let diag = m_ff[i * n_free + i];
+        if !diag.is_finite() {
+            return Err(FemrError::InvalidParameter(format!(
+                "non-finite mass diagonal at free DOF {i}"
+            )));
+        }
+        if diag > 0.0 {
+            m_idx.push(i);
+        } else if diag == 0.0 {
+            for j in 0..n_free {
+                if m_ff[i * n_free + j].abs() > 0.0 {
+                    return Err(FemrError::InvalidParameter(format!(
+                        "mass matrix has zero diagonal with non-zero off-diagonal coupling at DOF {i}"
+                    )));
+                }
+            }
+            s_idx.push(i);
+        } else {
+            return Err(FemrError::InvalidParameter(format!(
+                "negative mass diagonal ({diag}) at free DOF {i}"
+            )));
+        }
+    }
+
+    if m_idx.is_empty() {
+        return Err(FemrError::InvalidParameter(
+            "mass matrix has no positive diagonal entries; specify positive material density or nodal lumped masses"
+                .to_string(),
+        ));
+    }
+
+    Ok((m_idx, s_idx))
+}
+
+type CondensedModalTensors<R> = (Tensor<R>, Tensor<R>, Option<Tensor<R>>);
+
+fn condense_massless_dofs<R>(
+    client: &R::Client,
+    k_ff: &[f64],
+    m_ff: &[f64],
+    n_free: usize,
+    m_idx: &[usize],
+    s_idx: &[usize],
+    dtype: DType,
+) -> Result<CondensedModalTensors<R>, FemrError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R>,
+{
+    let n_m = m_idx.len();
+    let n_s = s_idx.len();
+    let device = client.device();
+
+    let k_mm = gather_block(k_ff, n_free, m_idx, m_idx);
+    let k_ms = gather_block(k_ff, n_free, m_idx, s_idx);
+    let k_sm = gather_block(k_ff, n_free, s_idx, m_idx);
+    let k_ss = gather_block(k_ff, n_free, s_idx, s_idx);
+    let m_mm = gather_block(m_ff, n_free, m_idx, m_idx);
+
+    let k_mm_t = tensor_from_f64::<R>(&k_mm, &[n_m, n_m], dtype, device)?;
+    let k_ms_t = tensor_from_f64::<R>(&k_ms, &[n_m, n_s], dtype, device)?;
+    let k_sm_t = tensor_from_f64::<R>(&k_sm, &[n_s, n_m], dtype, device)?;
+    let k_ss_t = tensor_from_f64::<R>(&k_ss, &[n_s, n_s], dtype, device)?;
+    let m_mm_t = tensor_from_f64::<R>(&m_mm, &[n_m, n_m], dtype, device)?;
+
+    let kss_inv_ksm = client
+        .solve(
+            &k_ss_t.contiguous().map_err(map_numr_err)?,
+            &k_sm_t.contiguous().map_err(map_numr_err)?,
+        )
+        .map_err(map_numr_err)?;
+    let cond_t = client
+        .mul_scalar(&kss_inv_ksm, -1.0)
+        .map_err(map_numr_err)?;
+    let k_coupling = client
+        .matmul(
+            &k_ms_t.contiguous().map_err(map_numr_err)?,
+            &cond_t.contiguous().map_err(map_numr_err)?,
+        )
+        .map_err(map_numr_err)?;
+    let k_red = client.add(&k_mm_t, &k_coupling).map_err(map_numr_err)?;
+    let k_red_t_view = k_red
+        .t()
+        .map_err(map_numr_err)?
+        .contiguous()
+        .map_err(map_numr_err)?;
+    let k_red_sym = client
+        .mul_scalar(
+            &client.add(&k_red, &k_red_t_view).map_err(map_numr_err)?,
+            0.5,
+        )
+        .map_err(map_numr_err)?;
+
+    Ok((k_red_sym, m_mm_t, Some(cond_t)))
+}
+
+fn gather_block(mat: &[f64], dim: usize, rows: &[usize], cols: &[usize]) -> Vec<f64> {
+    let mut out = Vec::with_capacity(rows.len() * cols.len());
+    for &r in rows {
+        let row_off = r * dim;
+        for &c in cols {
+            out.push(mat[row_off + c]);
+        }
+    }
+    out
+}
+
+fn quadratic_form(mat: &[f64], vec: &[f64], n: usize) -> f64 {
+    let mut total = 0.0_f64;
+    for (i, &vi) in vec.iter().enumerate() {
+        let row_off = i * n;
+        let mut row_dot = 0.0_f64;
+        for (j, &vj) in vec.iter().enumerate() {
+            row_dot += mat[row_off + j] * vj;
+        }
+        total += vi * row_dot;
+    }
+    total
+}
+
+#[cfg(test)]
+mod tests {
+    use femr_core::{
+        BeamSection, DofMask, Element, ElementId, ElementKind, FemrError, Material, MaterialId,
+        MaterialKind, Node, NodeId, Section, SectionId, StructuralModel,
+    };
+
+    use super::{ModalConfig, solve_modal_cpu};
+    use crate::assembly::MassFormulation;
+
+    #[test]
+    fn guyan_condensation_massless_beam_with_tip_mass() -> Result<(), FemrError> {
+        // Massless Euler-Bernoulli cantilever with lumped tip mass m -> omega = sqrt(3 E I / (m L^3)).
+        let length = 3.0;
+        let tip_mass = 250.0;
+        let sec = BeamSection::rectangular(0.15, 0.25)?;
+        let e = 210.0e9;
+        let mat = Material::new(
+            MaterialId(1),
+            "MasslessSteel",
+            MaterialKind::Isotropic {
+                elastic_modulus_pa: e,
+                poisson_ratio: 0.3,
+                density_kg_m3: 0.0,
+                thermal_coeff_per_k: 0.0,
+            },
+        )?;
+
+        let mut model = StructuralModel::new();
+        model.add_material(mat)?;
+        model.add_section(Section::beam(SectionId(1), "Rect", sec)?)?;
+        model.add_node(Node::with_restraint(
+            NodeId(1),
+            [0.0, 0.0, 0.0],
+            DofMask::fixed(),
+        ))?;
+        let mut tip = Node::new(NodeId(2), [length, 0.0, 0.0]);
+        tip.lumped_mass_kg = [tip_mass, tip_mass, tip_mass, 0.0, 0.0, 0.0];
+        model.add_node(tip)?;
+        model.add_element(Element::new(
+            ElementId(1),
+            ElementKind::Beam2 {
+                nodes: [NodeId(1), NodeId(2)],
+                section: SectionId(1),
+                material: MaterialId(1),
+                ref_vector: None,
+                timoshenko: false,
+            },
+        ))?;
+
+        let modal = solve_modal_cpu(
+            &model,
+            &ModalConfig {
+                num_modes: 3,
+                mass_formulation: MassFormulation::Consistent,
+                ..ModalConfig::default()
+            },
+        )?;
+        assert_eq!(modal.modes.len(), 3);
+
+        // Lowest mode is weak-axis bending (iz_m4), second is strong-axis bending (iy_m4).
+        let omega_weak = (3.0 * e * sec.iz_m4 / (tip_mass * length.powi(3))).sqrt();
+        let omega_strong = (3.0 * e * sec.iy_m4 / (tip_mass * length.powi(3))).sqrt();
+        assert!((modal.modes[0].omega_rad_s - omega_weak).abs() / omega_weak < 1e-10);
+        assert!((modal.modes[1].omega_rad_s - omega_strong).abs() / omega_strong < 1e-10);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_zero_mass_model_and_zero_modes() -> Result<(), FemrError> {
+        let mut model = StructuralModel::new();
+        model.add_material(Material::new(
+            MaterialId(1),
+            "ZeroRho",
+            MaterialKind::Isotropic {
+                elastic_modulus_pa: 210.0e9,
+                poisson_ratio: 0.3,
+                density_kg_m3: 0.0,
+                thermal_coeff_per_k: 0.0,
+            },
+        )?)?;
+        model.add_section(Section::beam(
+            SectionId(1),
+            "Rect",
+            BeamSection::rectangular(0.2, 0.3)?,
+        )?)?;
+        model.add_node(Node::with_restraint(
+            NodeId(1),
+            [0.0, 0.0, 0.0],
+            DofMask::fixed(),
+        ))?;
+        model.add_node(Node::new(NodeId(2), [2.0, 0.0, 0.0]))?;
+        model.add_element(Element::new(
+            ElementId(1),
+            ElementKind::Beam2 {
+                nodes: [NodeId(1), NodeId(2)],
+                section: SectionId(1),
+                material: MaterialId(1),
+                ref_vector: None,
+                timoshenko: false,
+            },
+        ))?;
+
+        assert!(matches!(
+            solve_modal_cpu(&model, &ModalConfig::default()),
+            Err(FemrError::InvalidParameter(_))
+        ));
+        assert!(matches!(
+            solve_modal_cpu(
+                &model,
+                &ModalConfig {
+                    num_modes: 0,
+                    ..ModalConfig::default()
+                }
+            ),
+            Err(FemrError::InvalidParameter(_))
+        ));
+        Ok(())
+    }
+}

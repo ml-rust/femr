@@ -7,8 +7,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::{
-    check_pack_at_least, check_pack_non_negative, check_pack_positive, check_pack_unit_interval,
-    DesignError,
+    DesignError, check_pack_at_least, check_pack_non_negative, check_pack_positive,
+    check_pack_unit_interval,
 };
 
 const BUILTIN_PACK_IDS: [&str; 3] = ["iso-baseline", "eurocode-generic", "aci-generic"];
@@ -219,7 +219,7 @@ impl DesignCodePack {
 
 #[cfg(test)]
 mod tests {
-    use super::{builtin_ids, DesignCodePack};
+    use super::{DesignCodePack, builtin_ids};
     use crate::error::DesignError;
 
     #[test]

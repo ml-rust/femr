@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::concrete::{RcBeamDesignResult, RcBeamInput};
 use crate::error::{
-    check_input_finite, check_input_non_negative, check_input_positive, DesignError,
+    DesignError, check_input_finite, check_input_non_negative, check_input_positive,
 };
 
 /// Nominal density of reinforcing steel in `kg/m^3`.
@@ -344,10 +344,10 @@ fn csv_escape(field: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        generate_beam_rebar_cage, polyline_length_m, rebar_mass_kg, BarBendingSchedule,
-        BarShapeCode,
+        BarBendingSchedule, BarShapeCode, generate_beam_rebar_cage, polyline_length_m,
+        rebar_mass_kg,
     };
-    use crate::concrete::{design_rc_beam, RcBeamInput};
+    use crate::concrete::{RcBeamInput, design_rc_beam};
     use crate::error::DesignError;
     use crate::pack::DesignCodePack;
 

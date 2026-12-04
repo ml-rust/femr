@@ -8,7 +8,7 @@ use std::f64::consts::PI;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{
-    check_input_finite, check_input_non_negative, check_input_positive, DesignError,
+    DesignError, check_input_finite, check_input_non_negative, check_input_positive,
 };
 use crate::pack::DesignCodePack;
 
@@ -506,7 +506,7 @@ fn ray_interaction_ratio(
 mod tests {
     use std::f64::consts::PI;
 
-    use super::{check_rc_column_pm, design_rc_beam, RcBeamInput, RcColumnInput};
+    use super::{RcBeamInput, RcColumnInput, check_rc_column_pm, design_rc_beam};
     use crate::error::DesignError;
     use crate::pack::DesignCodePack;
 

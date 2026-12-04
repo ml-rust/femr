@@ -7,8 +7,8 @@
 use femr_core::{FemrError, Material, MaterialKind};
 
 use crate::math::{
-    check_coords_finite, check_non_negative, det3, dot3, gauss_points_2, inv3, sub3,
-    symmetrize_from_upper, GEOM_LEN_TOL,
+    GEOM_LEN_TOL, check_coords_finite, check_non_negative, det3, dot3, gauss_points_2, inv3, sub3,
+    symmetrize_from_upper,
 };
 
 const NAT_HEX: [(f64, f64, f64); 8] = [

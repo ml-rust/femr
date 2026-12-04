@@ -6,7 +6,7 @@ use std::f64::consts::PI;
 use femr_core::BeamSection;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{check_input_finite, check_input_positive, DesignError};
+use crate::error::{DesignError, check_input_finite, check_input_positive};
 use crate::pack::DesignCodePack;
 
 /// Eurocode 3 / Perry-Robertson curve `b` imperfection factor for structural sections.
@@ -164,7 +164,7 @@ mod tests {
 
     use femr_core::BeamSection;
 
-    use super::{check_steel_member, SteelMemberInput, PERRY_ROBERTSON_ALPHA};
+    use super::{PERRY_ROBERTSON_ALPHA, SteelMemberInput, check_steel_member};
     use crate::error::DesignError;
     use crate::pack::DesignCodePack;
 
