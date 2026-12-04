@@ -1,2 +1,17 @@
 //! Canonical SI structural model: nodes, 6-DOF boundary conditions, isotropic and orthotropic
-//! materials, beam and shell cross-sections, nodal/distributed/thermal loads, and load combinations.
+//! materials, beam and shell cross-sections, nodal/distributed loads, and load combinations.
+
+pub mod error;
+pub mod ids;
+pub mod material;
+pub mod model;
+pub mod section;
+
+pub use error::FemrError;
+pub use ids::{ElementId, LoadCaseId, MaterialId, NodeId, SectionId};
+pub use material::{Material, MaterialKind};
+pub use model::{
+    BeamDistributedLoad, DofMap, DofMask, Element, ElementKind, LoadCase, LoadCombination,
+    NodalLoad, Node, StructuralModel,
+};
+pub use section::{BeamSection, Section, SectionKind, ShellSection};
