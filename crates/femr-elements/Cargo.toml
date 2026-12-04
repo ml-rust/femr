@@ -1,0 +1,16 @@
+[package]
+name = "femr-elements"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "3D Euler-Bernoulli/Timoshenko beam-column elements, MITC4 Mindlin-Reissner shells, and 8-node hexahedral solids"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+femr-core = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,18 @@
+[package]
+name = "femr-design"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Config-driven structural design packs (Eurocode, ACI, AISC, ISO), RC/steel member checks, and 3D rebar/BBS generation"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+femr-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,24 @@
+[package]
+name = "femr-solver"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Global FEA assembly, linear static, P-Delta geometric nonlinear, and generalized modal eigensolvers on numr"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+femr-core = { workspace = true }
+femr-elements = { workspace = true }
+numr = { workspace = true }
+thiserror = { workspace = true }
+
+[features]
+default = ["rayon"]
+rayon = ["numr/rayon"]
+cuda = ["numr/cuda"]
+wgpu = ["numr/wgpu"]
+
+[lints]
+workspace = true
