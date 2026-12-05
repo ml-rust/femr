@@ -1,6 +1,8 @@
 //! Global stiffness and mass assembly, linear static solver, P-Delta geometric nonlinear solver,
 //! and generalized eigenproblem modal analysis (`K phi = omega^2 M phi`) on `numr::Runtime`.
 
+#![forbid(unsafe_code)]
+
 mod tensor_bridge;
 
 pub mod assembly;
@@ -12,7 +14,9 @@ pub use assembly::{
     AssembledSystem, GlobalDofMap, MassFormulation, SystemPartition, assemble_geometric_stiffness,
     assemble_load_vector, assemble_mass, assemble_stiffness, assemble_system,
 };
-pub use modal::{ModalConfig, ModalSolution, ModeShape, solve_modal, solve_modal_cpu};
+pub use modal::{
+    ModalConfig, ModalSolution, ModeShape, solve_modal, solve_modal_analysis, solve_modal_cpu,
+};
 pub use numr::dtype::DType;
 pub use numr::runtime::Runtime;
 pub use numr::runtime::cpu::{CpuClient, CpuDevice, CpuRuntime};

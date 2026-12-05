@@ -9,11 +9,22 @@ use femr_core::{
     LoadCase, LoadCaseId, Material, MaterialId, NodalLoad, Node, NodeId, Section, SectionId,
     StructuralModel,
 };
-use femr_elements::beam_equivalent_nodal_load_global;
+use femr_elements::{beam_equivalent_nodal_load_global, mitc4_uniform_pressure_load_global};
 use femr_solver::{
     CpuDevice, CpuRuntime, DType, GlobalDofMap, MassFormulation, ModalConfig, PDeltaConfig,
-    Runtime, SolverConfig, StaticSolution, assemble_mass, solve_modal, solve_pdelta, solve_static,
+    Runtime, SolverConfig, StaticSolution, assemble_mass, solve_modal, solve_modal_analysis,
+    solve_pdelta, solve_static,
 };
+
+fn accumulate_wrench(sum_f: &mut [f64; 3], sum_m: &mut [f64; 3], pos: [f64; 3], wrench: [f64; 6]) {
+    let [fx, fy, fz, mx, my, mz] = wrench;
+    sum_f[0] += fx;
+    sum_f[1] += fy;
+    sum_f[2] += fz;
+    sum_m[0] += mx + pos[1] * fz - pos[2] * fy;
+    sum_m[1] += my + pos[2] * fx - pos[0] * fz;
+    sum_m[2] += mz + pos[0] * fy - pos[1] * fx;
+}
 
 fn global_force_and_moment_sum(
     model: &StructuralModel,
@@ -30,15 +41,7 @@ fn global_force_and_moment_sum(
             .get(&nodal.node)
             .ok_or(FemrError::NodeNotFound(nodal.node))?
             .coords_m;
-        let f = [nodal.forces_nm[0], nodal.forces_nm[1], nodal.forces_nm[2]];
-        let m = [nodal.forces_nm[3], nodal.forces_nm[4], nodal.forces_nm[5]];
-        for i in 0..3 {
-            sum_f[i] += f[i];
-            sum_m[i] += m[i];
-        }
-        sum_m[0] += pos[1] * f[2] - pos[2] * f[1];
-        sum_m[1] += pos[2] * f[0] - pos[0] * f[2];
-        sum_m[2] += pos[0] * f[1] - pos[1] * f[0];
+        accumulate_wrench(&mut sum_f, &mut sum_m, pos, nodal.forces_nm);
     }
 
     // Add beam distributed load equivalents.
@@ -66,17 +69,18 @@ fn global_force_and_moment_sum(
             .ok_or(FemrError::NodeNotFound(n1))?
             .coords_m;
         let feq = beam_equivalent_nodal_load_global(p0, p1, ref_vector, bl.local_force_n_per_m)?;
-        for (pos, chunk) in [(p0, &feq[0..6]), (p1, &feq[6..12])] {
-            let f = [chunk[0], chunk[1], chunk[2]];
-            let m = [chunk[3], chunk[4], chunk[5]];
-            for i in 0..3 {
-                sum_f[i] += f[i];
-                sum_m[i] += m[i];
-            }
-            sum_m[0] += pos[1] * f[2] - pos[2] * f[1];
-            sum_m[1] += pos[2] * f[0] - pos[0] * f[2];
-            sum_m[2] += pos[0] * f[1] - pos[1] * f[0];
-        }
+        accumulate_wrench(
+            &mut sum_f,
+            &mut sum_m,
+            p0,
+            [feq[0], feq[1], feq[2], feq[3], feq[4], feq[5]],
+        );
+        accumulate_wrench(
+            &mut sum_f,
+            &mut sum_m,
+            p1,
+            [feq[6], feq[7], feq[8], feq[9], feq[10], feq[11]],
+        );
     }
 
     // Add gravity body forces via consistent mass * g.
@@ -105,27 +109,14 @@ fn global_force_and_moment_sum(
                 }
                 *fg_d = dot;
             }
-            for i in 0..3 {
-                sum_f[i] += fg[i];
-                sum_m[i] += fg[3 + i];
-            }
-            sum_m[0] += pos[1] * fg[2] - pos[2] * fg[1];
-            sum_m[1] += pos[2] * fg[0] - pos[0] * fg[2];
-            sum_m[2] += pos[0] * fg[1] - pos[1] * fg[0];
+            accumulate_wrench(&mut sum_f, &mut sum_m, pos, fg);
         }
     }
 
     // Add support reactions at every node.
     for (&nid, node) in &model.nodes {
         let r = sol.reaction(nid)?;
-        let pos = node.coords_m;
-        for i in 0..3 {
-            sum_f[i] += r[i];
-            sum_m[i] += r[3 + i];
-        }
-        sum_m[0] += pos[1] * r[2] - pos[2] * r[1];
-        sum_m[1] += pos[2] * r[0] - pos[0] * r[2];
-        sum_m[2] += pos[0] * r[1] - pos[1] * r[0];
+        accumulate_wrench(&mut sum_f, &mut sum_m, node.coords_m, r);
     }
 
     Ok((sum_f, sum_m))
@@ -819,5 +810,209 @@ fn shell4_simply_supported_plate_and_hex8_axial_bar() -> Result<(), FemrError> {
         assert!(bar_m[i].abs() < 1e-9);
     }
     assert!(bar_sol.equilibrium_residual < 1e-9);
+    Ok(())
+}
+
+#[test]
+fn mitc4_thin_simply_supported_plate_uniform_pressure_8x8() -> Result<(), FemrError> {
+    let device = CpuDevice::new();
+    let client = CpuRuntime::default_client(&device);
+
+    let side = 2.0_f64;
+    let n_div = 8_usize;
+    let step = side / (n_div as f64);
+    let e = 210.0e9_f64;
+    let nu = 0.3_f64;
+    let q_pa = 1_000.0_f64;
+
+    // Verify both t/L = 1/100 and t/L = 1/1000 against Kirchhoff Navier w_max = 0.004062 * q L^4 / D.
+    for thickness in [side / 100.0, side / 1000.0] {
+        let mut plate = StructuralModel::new();
+        plate.add_material(Material::steel_s355(MaterialId(1)))?;
+        plate.add_section(Section::shell(SectionId(1), "ThinPlate", thickness)?)?;
+
+        let node_id =
+            |ix: usize, iy: usize| -> NodeId { NodeId((iy * (n_div + 1) + ix + 1) as u32) };
+        for iy in 0..=n_div {
+            for ix in 0..=n_div {
+                let on_edge = ix == 0 || ix == n_div || iy == 0 || iy == n_div;
+                let mask = if ix == 0 && iy == 0 {
+                    DofMask {
+                        ux: true,
+                        uy: true,
+                        uz: true,
+                        rx: false,
+                        ry: false,
+                        rz: false,
+                    }
+                } else if ix == n_div && iy == 0 {
+                    DofMask {
+                        ux: false,
+                        uy: true,
+                        uz: true,
+                        rx: false,
+                        ry: false,
+                        rz: false,
+                    }
+                } else if on_edge {
+                    DofMask::roller_z()
+                } else {
+                    DofMask::free()
+                };
+                plate.add_node(Node::with_restraint(
+                    node_id(ix, iy),
+                    [step * (ix as f64), step * (iy as f64), 0.0],
+                    mask,
+                ))?;
+            }
+        }
+
+        let mut lc = LoadCase::new(LoadCaseId(1), "UniformPressure");
+        let mut eid = 1_u32;
+        for iy in 0..n_div {
+            for ix in 0..n_div {
+                let n0 = node_id(ix, iy);
+                let n1 = node_id(ix + 1, iy);
+                let n2 = node_id(ix + 1, iy + 1);
+                let n3 = node_id(ix, iy + 1);
+                let coords = [
+                    [step * (ix as f64), step * (iy as f64), 0.0],
+                    [step * ((ix + 1) as f64), step * (iy as f64), 0.0],
+                    [step * ((ix + 1) as f64), step * ((iy + 1) as f64), 0.0],
+                    [step * (ix as f64), step * ((iy + 1) as f64), 0.0],
+                ];
+                plate.add_element(Element::new(
+                    ElementId(eid),
+                    ElementKind::Shell4 {
+                        nodes: [n0, n1, n2, n3],
+                        section: SectionId(1),
+                        material: MaterialId(1),
+                    },
+                ))?;
+                let fe = mitc4_uniform_pressure_load_global(coords, -q_pa)?;
+                for (a, nid) in [n0, n1, n2, n3].into_iter().enumerate() {
+                    let off = 6 * a;
+                    lc.nodal_loads.push(NodalLoad {
+                        node: nid,
+                        forces_nm: [
+                            fe[off],
+                            fe[off + 1],
+                            fe[off + 2],
+                            fe[off + 3],
+                            fe[off + 4],
+                            fe[off + 5],
+                        ],
+                    });
+                }
+                eid += 1;
+            }
+        }
+
+        let sol = solve_static::<CpuRuntime>(&client, &plate, &lc, &SolverConfig::default())?;
+        let d_rigidity = e * thickness.powi(3) / (12.0 * (1.0 - nu * nu));
+        let w_navier = 0.004_062_35 * q_pa * side.powi(4) / d_rigidity;
+        let center_nid = node_id(n_div / 2, n_div / 2);
+        let w_fem = -sol.displacement(center_nid)?[2];
+        let rel_err = (w_fem - w_navier).abs() / w_navier;
+        assert!(
+            rel_err < 0.02,
+            "t/L = {}: w_fem = {w_fem:.6e}, w_navier = {w_navier:.6e}, rel_err = {rel_err:.4e}",
+            thickness / side
+        );
+        let res_tol = if thickness / side >= 0.01 { 1e-8 } else { 1e-5 };
+        assert!(
+            sol.equilibrium_residual < res_tol,
+            "t/L = {}: residual = {:.3e}",
+            thickness / side,
+            sol.equilibrium_residual
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn cantilever_beam_6_elements_modal_and_mass_participation() -> Result<(), FemrError> {
+    let length = 5.0_f64;
+    let n_el = 6_usize;
+    let dx = length / (n_el as f64);
+    let sec = BeamSection::rectangular(0.15, 0.25)?;
+    let mat = Material::steel_s355(MaterialId(1));
+    let e = 210.0e9_f64;
+    let rho = 7850.0_f64;
+
+    let mut model = StructuralModel::new();
+    model.add_material(mat)?;
+    model.add_section(Section::beam(SectionId(1), "Rect", sec)?)?;
+    for i in 0..=n_el {
+        let mask = if i == 0 {
+            DofMask::fixed()
+        } else {
+            DofMask::free()
+        };
+        model.add_node(Node::with_restraint(
+            NodeId((i + 1) as u32),
+            [dx * (i as f64), 0.0, 0.0],
+            mask,
+        ))?;
+    }
+    for el in 0..n_el {
+        model.add_element(Element::new(
+            ElementId((el + 1) as u32),
+            ElementKind::Beam2 {
+                nodes: [NodeId((el + 1) as u32), NodeId((el + 2) as u32)],
+                section: SectionId(1),
+                material: MaterialId(1),
+                ref_vector: None,
+                timoshenko: false,
+            },
+        ))?;
+    }
+
+    let lambda_1 = 1.875_104_f64;
+    let f1_weak_exact = (lambda_1.powi(2) / (2.0 * PI * length.powi(2)))
+        * (e * sec.iz_m4 / (rho * sec.area_m2)).sqrt();
+    let f1_strong_exact = (lambda_1.powi(2) / (2.0 * PI * length.powi(2)))
+        * (e * sec.iy_m4 / (rho * sec.area_m2)).sqrt();
+
+    let device = CpuDevice::new();
+    let client = CpuRuntime::default_client(&device);
+    let n_free = 6 * n_el;
+    let modal = solve_modal_analysis::<CpuRuntime>(
+        &client,
+        &model,
+        &ModalConfig {
+            dtype: DType::F64,
+            num_modes: n_free,
+            mass_formulation: MassFormulation::Consistent,
+        },
+    )?;
+
+    assert_eq!(modal.modes.len(), n_free);
+    let err_weak = (modal.modes[0].frequency_hz - f1_weak_exact).abs() / f1_weak_exact;
+    let err_strong = (modal.modes[1].frequency_hz - f1_strong_exact).abs() / f1_strong_exact;
+    assert!(err_weak < 0.005, "6-el weak f1 rel err = {err_weak:.6e}");
+    assert!(
+        err_strong < 0.005,
+        "6-el strong f1 rel err = {err_strong:.6e}"
+    );
+
+    // Mode 0 is fundamental Y-bending, mode 1 is fundamental Z-bending.
+    // Analytical Euler-Bernoulli cantilever first-mode effective mass ratio is 0.6131 of total beam mass.
+    let total_beam_mass = rho * sec.area_m2 * length;
+    assert!((modal.modes[0].effective_mass[1] / total_beam_mass - 0.6131).abs() < 0.01);
+    assert!((modal.modes[1].effective_mass[2] / total_beam_mass - 0.6131).abs() < 0.01);
+
+    // Extracting all free modes recovers 100% of active free mass in all 3 translational axes.
+    for (axis, &cum_ratio) in modal
+        .cumulative_mass_participation
+        .iter()
+        .enumerate()
+        .take(3)
+    {
+        assert!(
+            (cum_ratio - 1.0).abs() < 1e-8,
+            "axis {axis} cumulative mass participation = {cum_ratio}"
+        );
+    }
     Ok(())
 }

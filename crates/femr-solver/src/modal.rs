@@ -37,7 +37,7 @@ impl Default for ModalConfig {
     }
 }
 
-/// Single structural natural vibration mode shape and frequency metrics.
+/// Single structural natural vibration mode shape, frequency metrics, and modal mass participation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModeShape {
     /// Zero-based index of the mode in ascending frequency order.
@@ -50,6 +50,12 @@ pub struct ModeShape {
     pub omega_rad_s: f64,
     /// Mass-normalized mode shape (`phi^T M phi = 1.0`) keyed by [`NodeId`].
     pub displacements: BTreeMap<NodeId, [f64; 6]>,
+    /// Modal participation factors `Gamma_d = phi^T M r_d` for `[ux, uy, uz, rx, ry, rz]`.
+    pub participation_factors: [f64; 6],
+    /// Effective modal mass `M_eff,d = Gamma_d^2` for `[ux, uy, uz, rx, ry, rz]` (`kg` or `kg*m^2`).
+    pub effective_mass: [f64; 6],
+    /// Modal mass participation ratio `M_eff,d / M_total,d` in `[0, 1]` for `[ux, uy, uz, rx, ry, rz]`.
+    pub mass_participation_ratio: [f64; 6],
 }
 
 /// Collection of structural vibration modes sorted ascending by natural frequency.
@@ -57,6 +63,10 @@ pub struct ModeShape {
 pub struct ModalSolution {
     /// Vibration modes ordered from lowest to highest [`ModeShape::frequency_hz`].
     pub modes: Vec<ModeShape>,
+    /// Total active free-DOF generalized mass `r_d^T M_ff r_d` for `[ux, uy, uz, rx, ry, rz]`.
+    pub total_free_mass: [f64; 6],
+    /// Cumulative modal mass participation ratio summed across all returned modes for `[ux, uy, uz, rx, ry, rz]`.
+    pub cumulative_mass_participation: [f64; 6],
 }
 
 /// Solves the generalized symmetric eigenproblem `K_ff phi = omega^2 M_ff phi` on `client`
@@ -208,6 +218,9 @@ where
     positive_pairs.sort_by(|a, b| a.1.total_cmp(&b.1));
     let keep = positive_pairs.len().min(config.num_modes);
 
+    let (m_r, total_free_mass) = build_rigid_body_mass_products(model, &dof_map, &m_ff, free)?;
+    let mut cumulative_mass_participation = [0.0_f64; 6];
+
     let zeros_c = vec![0.0_f64; dof_map.n_constrained()];
     let mut modes = Vec::with_capacity(keep);
 
@@ -233,6 +246,23 @@ where
             *val *= inv_sqrt_m;
         }
 
+        let mut participation_factors = [0.0_f64; 6];
+        let mut effective_mass = [0.0_f64; 6];
+        let mut mass_participation_ratio = [0.0_f64; 6];
+        for d in 0..6 {
+            let gamma = dot_slice(&phi_free, &m_r[d]);
+            let m_eff = gamma * gamma;
+            let ratio = if total_free_mass[d] > 0.0 {
+                m_eff / total_free_mass[d]
+            } else {
+                0.0
+            };
+            participation_factors[d] = gamma;
+            effective_mass[d] = m_eff;
+            mass_participation_ratio[d] = ratio;
+            cumulative_mass_participation[d] += ratio;
+        }
+
         let full_phi = dof_map.assemble_full_displacements(&phi_free, &zeros_c)?;
         let displacements = dof_map.vector_to_node_map(&full_phi);
 
@@ -246,10 +276,30 @@ where
             period_s,
             omega_rad_s,
             displacements,
+            participation_factors,
+            effective_mass,
+            mass_participation_ratio,
         });
     }
 
-    Ok(ModalSolution { modes })
+    Ok(ModalSolution {
+        modes,
+        total_free_mass,
+        cumulative_mass_participation,
+    })
+}
+
+/// Alias for [`solve_modal`] running generalized modal eigenvalue analysis on `client`.
+pub fn solve_modal_analysis<R>(
+    client: &R::Client,
+    model: &StructuralModel,
+    config: &ModalConfig,
+) -> Result<ModalSolution, FemrError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R>,
+{
+    solve_modal::<R>(client, model, config)
 }
 
 /// Convenience wrapper running [`solve_modal`] on the default [`CpuRuntime`] client.
@@ -371,6 +421,88 @@ fn gather_block(mat: &[f64], dim: usize, rows: &[usize], cols: &[usize]) -> Vec<
         }
     }
     out
+}
+
+fn dot_slice(a: &[f64], b: &[f64]) -> f64 {
+    let mut sum = 0.0_f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        sum += x * y;
+    }
+    sum
+}
+
+fn build_rigid_body_mass_products(
+    model: &StructuralModel,
+    dof_map: &GlobalDofMap,
+    m_ff: &[f64],
+    free: &[usize],
+) -> Result<([Vec<f64>; 6], [f64; 6]), FemrError> {
+    let n_free = free.len();
+    let mut r_vecs = [
+        vec![0.0_f64; n_free],
+        vec![0.0_f64; n_free],
+        vec![0.0_f64; n_free],
+        vec![0.0_f64; n_free],
+        vec![0.0_f64; n_free],
+        vec![0.0_f64; n_free],
+    ];
+
+    for (f_idx, &g_dof) in free.iter().enumerate() {
+        let (nid, local_dof) = dof_map.dof_to_node(g_dof).ok_or_else(|| {
+            FemrError::InvalidParameter(format!("free DOF index {g_dof} out of bounds"))
+        })?;
+        let pos = model
+            .nodes
+            .get(&nid)
+            .ok_or(FemrError::NodeNotFound(nid))?
+            .coords_m;
+
+        if local_dof < 3 {
+            r_vecs[local_dof][f_idx] = 1.0;
+        }
+        r_vecs[3][f_idx] = match local_dof {
+            1 => -pos[2],
+            2 => pos[1],
+            3 => 1.0,
+            _ => 0.0,
+        };
+        r_vecs[4][f_idx] = match local_dof {
+            0 => pos[2],
+            2 => -pos[0],
+            4 => 1.0,
+            _ => 0.0,
+        };
+        r_vecs[5][f_idx] = match local_dof {
+            0 => -pos[1],
+            1 => pos[0],
+            5 => 1.0,
+            _ => 0.0,
+        };
+    }
+
+    let mut m_r = [
+        vec![0.0_f64; n_free],
+        vec![0.0_f64; n_free],
+        vec![0.0_f64; n_free],
+        vec![0.0_f64; n_free],
+        vec![0.0_f64; n_free],
+        vec![0.0_f64; n_free],
+    ];
+    let mut total_free_mass = [0.0_f64; 6];
+
+    for d in 0..6 {
+        for (i, out) in m_r[d].iter_mut().enumerate() {
+            let row_off = i * n_free;
+            let mut sum = 0.0_f64;
+            for (j, &rj) in r_vecs[d].iter().enumerate() {
+                sum += m_ff[row_off + j] * rj;
+            }
+            *out = sum;
+        }
+        total_free_mass[d] = dot_slice(&r_vecs[d], &m_r[d]);
+    }
+
+    Ok((m_r, total_free_mass))
 }
 
 fn quadratic_form(mat: &[f64], vec: &[f64], n: usize) -> f64 {

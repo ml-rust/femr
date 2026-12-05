@@ -8,13 +8,15 @@
 use femr_core::{BeamSection, FemrError, Material, MaterialKind};
 
 use crate::math::{
-    GEOM_LEN_TOL, GEOM_SIN_TOL, check_coords_finite, check_finite, check_non_negative,
-    check_positive, cross3, norm3, normalize3, rotate_block_diagonal, rotate_vec_blocks, sub3,
-    symmetrize,
+    BEAM_XY_DOFS, BEAM_XZ_DOFS, GEOM_LEN_TOL, GEOM_SIN_TOL, add_beam_bending_submatrix,
+    check_coords_finite, check_finite, check_positive, cross3, norm3, normalize3,
+    rotate_block_diagonal, rotate_vec_blocks, sub3, symmetrize,
 };
 
-const XY_DOFS: [usize; 4] = [1, 5, 7, 11];
-const XZ_DOFS: [usize; 4] = [2, 4, 8, 10];
+pub use crate::geometric::{beam_geometric_stiffness_local, beam_global_geometric_stiffness};
+pub use crate::mass::{
+    beam_consistent_mass_local, beam_global_lumped_mass, beam_global_mass, beam_lumped_mass_local,
+};
 
 /// Builds the orthonormal local coordinate frame `[x_local, y_local, z_local]` and element
 /// length `L` (in meters) for a 2-node beam element from `p1` to `p2`.
@@ -136,160 +138,14 @@ pub fn beam_local_stiffness(
 
     let xy_sub =
         timoshenko_bending_4x4(e_x * section.iz_m4 / ((1.0 + phi_y) * l3), length_m, phi_y);
-    add_bending_submatrix(&mut k, XY_DOFS, &xy_sub, 1.0);
+    add_beam_bending_submatrix(&mut k, BEAM_XY_DOFS, &xy_sub, 1.0);
 
     let xz_sub =
         timoshenko_bending_4x4(e_x * section.iy_m4 / ((1.0 + phi_z) * l3), length_m, phi_z);
-    add_bending_submatrix(&mut k, XZ_DOFS, &xz_sub, -1.0);
+    add_beam_bending_submatrix(&mut k, BEAM_XZ_DOFS, &xz_sub, -1.0);
 
     symmetrize(&mut k);
     Ok(k)
-}
-
-/// Computes the exact `12x12` consistent geometric stiffness matrix `K_g` in local coordinates
-/// for linearized P-Delta and Euler buckling analysis.
-///
-/// Sign convention: `axial_force_n > 0` indicates tension (stress stiffening), and
-/// `axial_force_n < 0` indicates compression (destabilizing P-Delta softening).
-/// Returns a zero matrix if `length_m <= 0` or any input is non-finite.
-#[must_use]
-pub fn beam_geometric_stiffness_local(length_m: f64, axial_force_n: f64) -> [[f64; 12]; 12] {
-    if !(length_m.is_finite() && length_m > 0.0 && axial_force_n.is_finite()) {
-        return [[0.0; 12]; 12];
-    }
-
-    let c = axial_force_n / length_m;
-    let l2 = length_m * length_m;
-    let sub = [
-        [1.2 * c, 0.1 * length_m * c, -1.2 * c, 0.1 * length_m * c],
-        [
-            0.1 * length_m * c,
-            (2.0 / 15.0) * l2 * c,
-            -0.1 * length_m * c,
-            -(1.0 / 30.0) * l2 * c,
-        ],
-        [-1.2 * c, -0.1 * length_m * c, 1.2 * c, -0.1 * length_m * c],
-        [
-            0.1 * length_m * c,
-            -(1.0 / 30.0) * l2 * c,
-            -0.1 * length_m * c,
-            (2.0 / 15.0) * l2 * c,
-        ],
-    ];
-
-    let mut kg = [[0.0_f64; 12]; 12];
-    add_bending_submatrix(&mut kg, XY_DOFS, &sub, 1.0);
-    add_bending_submatrix(&mut kg, XZ_DOFS, &sub, -1.0);
-    symmetrize(&mut kg);
-    kg
-}
-
-/// Computes the exact `12x12` consistent mass matrix in element local coordinates.
-///
-/// Uses linear shape functions for axial and torsional DOFs (polar inertia `Iy + Iz`) and
-/// cubic Hermitian shape functions for transverse bending in both local planes.
-/// Returns a zero matrix if inputs are invalid or non-finite.
-#[must_use]
-pub fn beam_consistent_mass_local(
-    length_m: f64,
-    section: &BeamSection,
-    density_kg_m3: f64,
-) -> [[f64; 12]; 12] {
-    if !(length_m.is_finite()
-        && length_m > 0.0
-        && density_kg_m3.is_finite()
-        && density_kg_m3 >= 0.0
-        && section.validate().is_ok())
-    {
-        return [[0.0; 12]; 12];
-    }
-
-    let total_mass = density_kg_m3 * section.area_m2 * length_m;
-    let mut m = [[0.0_f64; 12]; 12];
-
-    let ma = total_mass / 6.0;
-    m[0][0] = 2.0 * ma;
-    m[0][6] = ma;
-    m[6][0] = ma;
-    m[6][6] = 2.0 * ma;
-
-    let ip = section.iy_m4 + section.iz_m4;
-    let mt = density_kg_m3 * ip * length_m / 6.0;
-    m[3][3] = 2.0 * mt;
-    m[3][9] = mt;
-    m[9][3] = mt;
-    m[9][9] = 2.0 * mt;
-
-    let c = total_mass / 420.0;
-    let l2 = length_m * length_m;
-    let sub = [
-        [
-            156.0 * c,
-            22.0 * length_m * c,
-            54.0 * c,
-            -13.0 * length_m * c,
-        ],
-        [
-            22.0 * length_m * c,
-            4.0 * l2 * c,
-            13.0 * length_m * c,
-            -3.0 * l2 * c,
-        ],
-        [
-            54.0 * c,
-            13.0 * length_m * c,
-            156.0 * c,
-            -22.0 * length_m * c,
-        ],
-        [
-            -13.0 * length_m * c,
-            -3.0 * l2 * c,
-            -22.0 * length_m * c,
-            4.0 * l2 * c,
-        ],
-    ];
-
-    add_bending_submatrix(&mut m, XY_DOFS, &sub, 1.0);
-    add_bending_submatrix(&mut m, XZ_DOFS, &sub, -1.0);
-    symmetrize(&mut m);
-    m
-}
-
-/// Computes a diagonal `12x12` lumped mass matrix in element local coordinates.
-///
-/// Assigns `0.5 * rho * A * L` to each translational DOF, `0.5 * rho * (Iy + Iz) * L` to
-/// torsion, and Hinton-Rock-Zienkiewicz rotational inertia `rho * A * L^3 / 78` to bending
-/// rotations so the matrix remains strictly positive definite when `density_kg_m3 > 0`.
-#[must_use]
-pub fn beam_lumped_mass_local(
-    length_m: f64,
-    section: &BeamSection,
-    density_kg_m3: f64,
-) -> [[f64; 12]; 12] {
-    if !(length_m.is_finite()
-        && length_m > 0.0
-        && density_kg_m3.is_finite()
-        && density_kg_m3 >= 0.0
-        && section.validate().is_ok())
-    {
-        return [[0.0; 12]; 12];
-    }
-
-    let half_mass = 0.5 * density_kg_m3 * section.area_m2 * length_m;
-    let half_torsion = 0.5 * density_kg_m3 * (section.iy_m4 + section.iz_m4) * length_m;
-    let rot_inertia = density_kg_m3 * section.area_m2 * length_m.powi(3) / 78.0;
-
-    let mut m = [[0.0_f64; 12]; 12];
-    for idx in [0, 1, 2, 6, 7, 8] {
-        m[idx][idx] = half_mass;
-    }
-    for idx in [3, 9] {
-        m[idx][idx] = half_torsion;
-    }
-    for idx in [4, 5, 10, 11] {
-        m[idx][idx] = rot_inertia;
-    }
-    m
 }
 
 /// Computes the `12x12` elastic beam-column stiffness matrix in global coordinates via
@@ -305,34 +161,6 @@ pub fn beam_global_stiffness(
     let (frame, length_m) = beam_local_frame(p1, p2, ref_vec)?;
     let k_local = beam_local_stiffness(length_m, section, material, timoshenko)?;
     Ok(rotate_block_diagonal(&frame, &k_local))
-}
-
-/// Computes the `12x12` geometric stiffness matrix in global coordinates via `T^T K_g_local T`.
-pub fn beam_global_geometric_stiffness(
-    p1: [f64; 3],
-    p2: [f64; 3],
-    ref_vec: Option<[f64; 3]>,
-    axial_force_n: f64,
-) -> Result<[[f64; 12]; 12], FemrError> {
-    check_finite(axial_force_n, "axial_force_n")?;
-    let (frame, length_m) = beam_local_frame(p1, p2, ref_vec)?;
-    let kg_local = beam_geometric_stiffness_local(length_m, axial_force_n);
-    Ok(rotate_block_diagonal(&frame, &kg_local))
-}
-
-/// Computes the `12x12` consistent mass matrix in global coordinates via `T^T M_local T`.
-pub fn beam_global_mass(
-    p1: [f64; 3],
-    p2: [f64; 3],
-    ref_vec: Option<[f64; 3]>,
-    section: &BeamSection,
-    density_kg_m3: f64,
-) -> Result<[[f64; 12]; 12], FemrError> {
-    section.validate()?;
-    check_non_negative(density_kg_m3, "density_kg_m3")?;
-    let (frame, length_m) = beam_local_frame(p1, p2, ref_vec)?;
-    let m_local = beam_consistent_mass_local(length_m, section, density_kg_m3);
-    Ok(rotate_block_diagonal(&frame, &m_local))
 }
 
 /// Computes the consistent equivalent nodal load vector in element local coordinates for a
@@ -444,31 +272,13 @@ fn timoshenko_bending_4x4(coeff: f64, length_m: f64, phi: f64) -> [[f64; 4]; 4] 
     ]
 }
 
-fn add_bending_submatrix(
-    target: &mut [[f64; 12]; 12],
-    dofs: [usize; 4],
-    sub: &[[f64; 4]; 4],
-    theta_sign: f64,
-) {
-    let signs = [1.0, theta_sign, 1.0, theta_sign];
-    for (a, &row_idx) in dofs.iter().enumerate() {
-        for (b, &col_idx) in dofs.iter().enumerate() {
-            target[row_idx][col_idx] += signs[a] * signs[b] * sub[a][b];
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::f64::consts::PI;
-
     use femr_core::{BeamSection, FemrError, Material, MaterialId, MaterialKind};
 
     use super::{
-        beam_consistent_mass_local, beam_end_forces_local, beam_equivalent_nodal_load_global,
-        beam_equivalent_nodal_load_local, beam_geometric_stiffness_local,
-        beam_global_geometric_stiffness, beam_global_mass, beam_global_stiffness, beam_local_frame,
-        beam_local_stiffness, beam_lumped_mass_local,
+        beam_end_forces_local, beam_equivalent_nodal_load_global, beam_equivalent_nodal_load_local,
+        beam_global_stiffness, beam_local_frame, beam_local_stiffness,
     };
     use crate::math::{cross3, dot3};
 
@@ -635,30 +445,6 @@ mod tests {
     }
 
     #[test]
-    fn mass_conservation_consistent_and_lumped() -> Result<(), FemrError> {
-        let p1 = [-1.0, 2.0, 0.5];
-        let p2 = [3.0, 5.0, 2.5];
-        let sec = BeamSection::i_section(0.4, 0.2, 0.016, 0.010)?;
-        let rho = 7850.0;
-        let (_, len) = beam_local_frame(p1, p2, None)?;
-        let exact_mass = rho * sec.area_m2 * len;
-
-        let m_global = beam_global_mass(p1, p2, None, &sec, rho)?;
-        let m_lumped = beam_lumped_mass_local(len, &sec, rho);
-        let m_cons_local = beam_consistent_mass_local(len, &sec, rho);
-
-        for axis in 0..3 {
-            let mut u = [0.0; 12];
-            u[axis] = 1.0;
-            u[6 + axis] = 1.0;
-            assert!((quad_form_12(&m_global, &u) - exact_mass).abs() < 1e-10 * exact_mass);
-            assert!((quad_form_12(&m_lumped, &u) - exact_mass).abs() < 1e-10 * exact_mass);
-            assert!((quad_form_12(&m_cons_local, &u) - exact_mass).abs() < 1e-10 * exact_mass);
-        }
-        Ok(())
-    }
-
-    #[test]
     fn timoshenko_vs_euler_bernoulli_thick_and_slender_beams() -> Result<(), FemrError> {
         let b = 0.20;
         let h = 0.50;
@@ -743,89 +529,6 @@ mod tests {
         for &tip_val in &reactions_local[6..12] {
             assert!(tip_val.abs() < 1e-8);
         }
-        Ok(())
-    }
-
-    #[test]
-    fn euler_buckling_load_via_geometric_stiffness() -> Result<(), FemrError> {
-        let total_len = 6.0;
-        let n_el = 8_usize;
-        let el_len = total_len / (n_el as f64);
-        let sec = BeamSection::rectangular(0.15, 0.30)?;
-        let mat = Material::steel_s355(MaterialId(1));
-        let e = 210.0e9;
-
-        let ke_el = beam_local_stiffness(el_len, &sec, &mat, false)?;
-        let kg_unit = beam_geometric_stiffness_local(el_len, 1.0);
-        // Check global wrapper matches local along X axis.
-        let kg_glob =
-            beam_global_geometric_stiffness([0.0, 0.0, 0.0], [el_len, 0.0, 0.0], None, -1000.0)?;
-        assert!((kg_glob[8][8] + 1000.0 * kg_unit[8][8]).abs() < 1e-10);
-
-        // Assemble x-z bending DOFs [w, theta_y] across n_el + 1 nodes (pinned-pinned).
-        let n_nodes = n_el + 1;
-        let total_dofs = 2 * n_nodes;
-        let mut ke = vec![vec![0.0; total_dofs]; total_dofs];
-        let mut kg = vec![vec![0.0; total_dofs]; total_dofs];
-        let local_idx = [2_usize, 4, 8, 10];
-        for el in 0..n_el {
-            let map = [2 * el, 2 * el + 1, 2 * el + 2, 2 * el + 3];
-            for (a, &la) in local_idx.iter().enumerate() {
-                for (b, &lb) in local_idx.iter().enumerate() {
-                    ke[map[a]][map[b]] += ke_el[la][lb];
-                    kg[map[a]][map[b]] += kg_unit[la][lb];
-                }
-            }
-        }
-
-        // Free DOFs for pinned-pinned: omit w_0 (0) and w_n (2*n_el).
-        let free: Vec<usize> = (0..total_dofs)
-            .filter(|&d| d != 0 && d != 2 * n_el)
-            .collect();
-        let nf = free.len();
-        let mut ke_r = vec![vec![0.0; nf]; nf];
-        let mut kg_r = vec![vec![0.0; nf]; nf];
-        for (i, &fi) in free.iter().enumerate() {
-            for (j, &fj) in free.iter().enumerate() {
-                ke_r[i][j] = ke[fi][fj];
-                kg_r[i][j] = kg[fi][fj];
-            }
-        }
-
-        // Inverse iteration on K_e * x = lambda * K_g_unit * x for smallest eigenvalue P_cr.
-        let mut v = vec![1.0_f64; nf];
-        let mut p_est = 0.0_f64;
-        for _ in 0..20 {
-            let mut rhs = vec![0.0_f64; nf];
-            for (i, row) in kg_r.iter().enumerate() {
-                for (&g_ij, &vj) in row.iter().zip(v.iter()) {
-                    rhs[i] += g_ij * vj;
-                }
-            }
-            let mut a_copy = ke_r.clone();
-            let mut w = solve_dense(&mut a_copy, &mut rhs)?;
-            let mut num = 0.0_f64;
-            let mut den = 0.0_f64;
-            for (i, &wi) in w.iter().enumerate() {
-                let mut kw_i = 0.0_f64;
-                let mut gw_i = 0.0_f64;
-                for ((&k_ij, &g_ij), &wj) in ke_r[i].iter().zip(kg_r[i].iter()).zip(w.iter()) {
-                    kw_i += k_ij * wj;
-                    gw_i += g_ij * wj;
-                }
-                num += wi * kw_i;
-                den += wi * gw_i;
-            }
-            p_est = num / den;
-            let max_w = w.iter().fold(0.0_f64, |acc, &x| acc.max(x.abs()));
-            for val in &mut w {
-                *val /= max_w;
-            }
-            v = w;
-        }
-
-        let p_exact = PI * PI * e * sec.iy_m4 / (total_len * total_len);
-        assert!((p_est - p_exact).abs() / p_exact < 1e-4);
         Ok(())
     }
 }

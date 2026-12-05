@@ -4,6 +4,22 @@ use femr_core::FemrError;
 
 pub(crate) const GEOM_LEN_TOL: f64 = 1e-12;
 pub(crate) const GEOM_SIN_TOL: f64 = 1e-9;
+pub(crate) const BEAM_XY_DOFS: [usize; 4] = [1, 5, 7, 11];
+pub(crate) const BEAM_XZ_DOFS: [usize; 4] = [2, 4, 8, 10];
+
+pub(crate) fn add_beam_bending_submatrix(
+    target: &mut [[f64; 12]; 12],
+    dofs: [usize; 4],
+    sub: &[[f64; 4]; 4],
+    theta_sign: f64,
+) {
+    let signs = [1.0, theta_sign, 1.0, theta_sign];
+    for (a, &row_idx) in dofs.iter().enumerate() {
+        for (b, &col_idx) in dofs.iter().enumerate() {
+            target[row_idx][col_idx] += signs[a] * signs[b] * sub[a][b];
+        }
+    }
+}
 
 #[inline]
 pub(crate) fn gauss_points_2() -> [f64; 2] {
