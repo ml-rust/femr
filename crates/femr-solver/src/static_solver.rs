@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use femr_core::{ElementId, FemrError, LoadCase, NodeId, StructuralModel};
+use numr::algorithm::iterative::IterativeSolvers;
 use numr::algorithm::linalg::LinearAlgebraAlgorithms;
 use numr::dtype::DType;
 use numr::ops::{ScalarOps, TensorOps};
@@ -10,10 +11,13 @@ use numr::runtime::Runtime;
 use numr::runtime::cpu::{CpuDevice, CpuRuntime};
 
 use crate::assembly::{
-    GlobalDofMap, MassFormulation, assemble_load_vector, assemble_stiffness, mat_vec_mul,
-    recover_beam_end_forces,
+    GlobalDofMap, MassFormulation, assemble_load_vector, assemble_stiffness,
+    assemble_stiffness_csr, mat_vec_mul, recover_beam_end_forces,
 };
-use crate::tensor_bridge::{check_float_dtype, solve_partitioned_numr};
+use crate::sparse::{SPARSE_DOF_THRESHOLD, SparseCsrMatrix};
+use crate::tensor_bridge::{
+    check_float_dtype, solve_partitioned_numr, solve_partitioned_sparse_numr,
+};
 
 /// Configuration for linear static finite element analysis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +80,9 @@ impl StaticSolution {
 }
 
 /// Solves linear static equilibrium `K_ff u_f = F_f` on `client` for `model` and `load_case`.
+///
+/// Automatically routes models with `n_dof > SPARSE_DOF_THRESHOLD` through sparse CSR assembly
+/// and preconditioned conjugate gradient (`IC(0)` with `Jacobi` fallback).
 pub fn solve_static<R>(
     client: &R::Client,
     model: &StructuralModel,
@@ -84,13 +91,16 @@ pub fn solve_static<R>(
 ) -> Result<StaticSolution, FemrError>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
 {
     solve_static_with_prescribed::<R>(client, model, load_case, None, config)
 }
 
 /// Solves linear static equilibrium `K_ff u_f = F_f - K_fc u_c` on `client` with optional
 /// prescribed displacements `u_c` on restrained DOFs.
+///
+/// Automatically routes models with `n_dof > SPARSE_DOF_THRESHOLD` through sparse CSR assembly
+/// and preconditioned conjugate gradient (`IC(0)` with `Jacobi` fallback).
 pub fn solve_static_with_prescribed<R>(
     client: &R::Client,
     model: &StructuralModel,
@@ -100,7 +110,7 @@ pub fn solve_static_with_prescribed<R>(
 ) -> Result<StaticSolution, FemrError>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
 {
     check_float_dtype::<R>(config.dtype)?;
     model.validate()?;
@@ -111,20 +121,34 @@ where
     }
 
     let dof_map = GlobalDofMap::from_model(model)?;
-    let k_global = assemble_stiffness(model, &dof_map)?;
     let f_global = assemble_load_vector(model, &dof_map, load_case)?;
     let u_c = dof_map.build_prescribed_vector(prescribed)?;
 
-    let (solution, _) = solve_with_stiffness_matrix::<R>(
-        client,
-        model,
-        load_case,
-        &dof_map,
-        &k_global,
-        &f_global,
-        &u_c,
-        config.dtype,
-    )?;
+    let (solution, _) = if dof_map.n_dof() > SPARSE_DOF_THRESHOLD {
+        let k_global = assemble_stiffness_csr(model, &dof_map)?;
+        solve_with_sparse_stiffness_matrix::<R>(
+            client,
+            model,
+            load_case,
+            &dof_map,
+            &k_global,
+            &f_global,
+            &u_c,
+            config.dtype,
+        )?
+    } else {
+        let k_global = assemble_stiffness(model, &dof_map)?;
+        solve_with_stiffness_matrix::<R>(
+            client,
+            model,
+            load_case,
+            &dof_map,
+            &k_global,
+            &f_global,
+            &u_c,
+            config.dtype,
+        )?
+    };
     Ok(solution)
 }
 
@@ -137,6 +161,72 @@ pub fn solve_static_cpu(
     let device = CpuDevice::new();
     let client = CpuRuntime::default_client(&device);
     solve_static::<CpuRuntime>(&client, model, load_case, config)
+}
+
+/// Solves linear static equilibrium `K_ff u_f = F_f` unconditionally using sparse CSR assembly
+/// and preconditioned conjugate gradient (`IC(0)` with `Jacobi` fallback) with zero dense
+/// `O(n_dof^2)` allocation.
+pub fn solve_static_sparse<R>(
+    client: &R::Client,
+    model: &StructuralModel,
+    load_case: &LoadCase,
+    config: &SolverConfig,
+) -> Result<StaticSolution, FemrError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: IterativeSolvers<R>,
+{
+    solve_static_sparse_with_prescribed::<R>(client, model, load_case, None, config)
+}
+
+/// Solves linear static equilibrium `K_ff u_f = F_f - K_fc u_c` unconditionally using sparse CSR
+/// assembly and preconditioned conjugate gradient (`IC(0)` with `Jacobi` fallback).
+pub fn solve_static_sparse_with_prescribed<R>(
+    client: &R::Client,
+    model: &StructuralModel,
+    load_case: &LoadCase,
+    prescribed: Option<&BTreeMap<NodeId, [Option<f64>; 6]>>,
+    config: &SolverConfig,
+) -> Result<StaticSolution, FemrError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: IterativeSolvers<R>,
+{
+    check_float_dtype::<R>(config.dtype)?;
+    model.validate()?;
+    if model.elements.is_empty() {
+        return Err(FemrError::InvalidParameter(
+            "structural model contains no elements".to_string(),
+        ));
+    }
+
+    let dof_map = GlobalDofMap::from_model(model)?;
+    let k_global = assemble_stiffness_csr(model, &dof_map)?;
+    let f_global = assemble_load_vector(model, &dof_map, load_case)?;
+    let u_c = dof_map.build_prescribed_vector(prescribed)?;
+
+    let (solution, _) = solve_with_sparse_stiffness_matrix::<R>(
+        client,
+        model,
+        load_case,
+        &dof_map,
+        &k_global,
+        &f_global,
+        &u_c,
+        config.dtype,
+    )?;
+    Ok(solution)
+}
+
+/// Convenience wrapper running [`solve_static_sparse`] on the default [`CpuRuntime`] client.
+pub fn solve_static_sparse_cpu(
+    model: &StructuralModel,
+    load_case: &LoadCase,
+    config: &SolverConfig,
+) -> Result<StaticSolution, FemrError> {
+    let device = CpuDevice::new();
+    let client = CpuRuntime::default_client(&device);
+    solve_static_sparse::<CpuRuntime>(&client, model, load_case, config)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -175,6 +265,71 @@ where
 
     let full_u = dof_map.assemble_full_displacements(&u_f, u_c)?;
     let ku = mat_vec_mul(k_mat, &full_u, n_dof);
+
+    let mut full_r = vec![0.0_f64; n_dof];
+    for &g in cons {
+        full_r[g] = ku[g] - f_global[g];
+    }
+
+    let mut res_sq = 0.0_f64;
+    for g in 0..n_dof {
+        let diff = ku[g] - f_global[g] - full_r[g];
+        res_sq += diff * diff;
+    }
+    let equilibrium_residual = res_sq.sqrt();
+
+    let displacements = dof_map.vector_to_node_map(&full_u);
+    let reactions = dof_map.vector_to_node_map(&full_r);
+
+    let mut max_displacement_m = 0.0_f64;
+    for disp in displacements.values() {
+        let mag = (disp[0] * disp[0] + disp[1] * disp[1] + disp[2] * disp[2]).sqrt();
+        if mag > max_displacement_m {
+            max_displacement_m = mag;
+        }
+    }
+
+    let beam_end_forces = recover_beam_end_forces(model, load_case, dof_map, &full_u)?;
+
+    Ok((
+        StaticSolution {
+            displacements,
+            reactions,
+            beam_end_forces,
+            max_displacement_m,
+            equilibrium_residual,
+        },
+        full_u,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_with_sparse_stiffness_matrix<R>(
+    client: &R::Client,
+    model: &StructuralModel,
+    load_case: &LoadCase,
+    dof_map: &GlobalDofMap,
+    k_csr: &SparseCsrMatrix,
+    f_global: &[f64],
+    u_c: &[f64],
+    dtype: DType,
+) -> Result<(StaticSolution, Vec<f64>), FemrError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: IterativeSolvers<R>,
+{
+    let n_dof = dof_map.n_dof();
+    let free = dof_map.free_dofs();
+    let cons = dof_map.constrained_dofs();
+
+    let k_ff = k_csr.extract_submatrix(free, dof_map.global_to_free_map(), free.len())?;
+    let k_fc = k_csr.extract_submatrix(free, dof_map.global_to_constrained_map(), cons.len())?;
+    let f_f = dof_map.extract_subvector(f_global, free)?;
+
+    let u_f = solve_partitioned_sparse_numr::<R>(client, &k_ff, &k_fc, &f_f, u_c, dtype)?;
+
+    let full_u = dof_map.assemble_full_displacements(&u_f, u_c)?;
+    let ku = k_csr.spmv(&full_u)?;
 
     let mut full_r = vec![0.0_f64; n_dof];
     for &g in cons {
@@ -295,6 +450,96 @@ mod tests {
             solve_static_cpu(&model, &lc, &bad_cfg),
             Err(FemrError::InvalidParameter(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_static_large_cantilever_matches_analytical_solution() -> Result<(), FemrError> {
+        use femr_core::NodalLoad;
+
+        use super::{solve_static_sparse_cpu, solve_static_sparse_with_prescribed};
+        use crate::assembly::GlobalDofMap;
+        use crate::sparse::SPARSE_DOF_THRESHOLD;
+
+        // 120 Euler-Bernoulli beam elements -> 121 nodes -> n_dof = 726 > SPARSE_DOF_THRESHOLD (600).
+        let n_elems: u32 = 120;
+        let length = 6.0;
+        let tip_load_z = -10_000.0;
+        let sec = BeamSection::rectangular(0.20, 0.30)?;
+        let mat = Material::steel_s355(MaterialId(1));
+        let e = 210.0e9;
+
+        let mut model = StructuralModel::new();
+        model.add_material(mat)?;
+        model.add_section(Section::beam(SectionId(1), "Rect", sec)?)?;
+        for i in 0..=n_elems {
+            let x = length * f64::from(i) / f64::from(n_elems);
+            let nid = NodeId(i + 1);
+            if i == 0 {
+                model.add_node(Node::with_restraint(nid, [x, 0.0, 0.0], DofMask::fixed()))?;
+            } else {
+                model.add_node(Node::new(nid, [x, 0.0, 0.0]))?;
+            }
+        }
+        for i in 0..n_elems {
+            model.add_element(Element::new(
+                ElementId(i + 1),
+                ElementKind::Beam2 {
+                    nodes: [NodeId(i + 1), NodeId(i + 2)],
+                    section: SectionId(1),
+                    material: MaterialId(1),
+                    ref_vector: None,
+                    timoshenko: false,
+                },
+            ))?;
+        }
+
+        let dof_map = GlobalDofMap::from_model(&model)?;
+        assert!(dof_map.n_dof() > SPARSE_DOF_THRESHOLD);
+
+        let tip_node = NodeId(n_elems + 1);
+        let mut lc = LoadCase::new(LoadCaseId(1), "TipShear");
+        lc.nodal_loads.push(NodalLoad {
+            node: tip_node,
+            forces_nm: [0.0, 0.0, tip_load_z, 0.0, 0.0, 0.0],
+        });
+
+        // Automatic sparse routing via solve_static_cpu above SPARSE_DOF_THRESHOLD.
+        let sol_auto = solve_static_cpu(&model, &lc, &SolverConfig::default())?;
+        // Explicit sparse entrypoint.
+        let sol_sparse = solve_static_sparse_cpu(&model, &lc, &SolverConfig::default())?;
+
+        let expected_uz = tip_load_z * length.powi(3) / (3.0 * e * sec.iy_m4);
+        let expected_ry = -tip_load_z * length.powi(2) / (2.0 * e * sec.iy_m4);
+        let expected_rz_base = -tip_load_z;
+        let expected_my_base = tip_load_z * length;
+
+        for sol in [&sol_auto, &sol_sparse] {
+            let u_tip = sol.displacement(tip_node)?;
+            let r_base = sol.reaction(NodeId(1))?;
+            assert!((u_tip[2] - expected_uz).abs() / expected_uz.abs() < 1e-6);
+            assert!((u_tip[4] - expected_ry).abs() / expected_ry.abs() < 1e-6);
+            assert!((r_base[2] - expected_rz_base).abs() / expected_rz_base.abs() < 1e-6);
+            assert!((r_base[4] - expected_my_base).abs() / expected_my_base.abs() < 1e-6);
+            assert!(sol.equilibrium_residual / tip_load_z.abs() < 1e-6);
+        }
+
+        // Verify sparse solver with prescribed base translation yields exact rigid-body shift.
+        let delta = 0.005;
+        let empty_lc = LoadCase::new(LoadCaseId(2), "BaseShift");
+        let mut prescribed = BTreeMap::new();
+        prescribed.insert(NodeId(1), [None, None, Some(delta), None, None, None]);
+        let device = CpuDevice::new();
+        let client = CpuRuntime::default_client(&device);
+        let sol_shift = solve_static_sparse_with_prescribed::<CpuRuntime>(
+            &client,
+            &model,
+            &empty_lc,
+            Some(&prescribed),
+            &SolverConfig::default(),
+        )?;
+        let u_tip_shift = sol_shift.displacement(tip_node)?;
+        assert!((u_tip_shift[2] - delta).abs() / delta < 1e-6);
         Ok(())
     }
 }

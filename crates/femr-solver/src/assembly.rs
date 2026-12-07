@@ -13,6 +13,11 @@ use femr_elements::{
     beam_lumped_mass_local, hex8_consistent_mass, hex8_stiffness, shell4_global_mass,
     shell4_global_stiffness,
 };
+use numr::dtype::DType;
+use numr::runtime::Runtime;
+use numr::sparse::CsrData;
+
+use crate::sparse::{CsrBuilder, SparseCsrMatrix};
 
 /// Mass matrix discretization formulation for dynamic and modal analysis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -191,6 +196,14 @@ impl GlobalDofMap {
             .get(global_dof)
             .copied()
             .flatten()
+    }
+
+    pub(crate) fn global_to_free_map(&self) -> &[Option<usize>] {
+        &self.global_to_free
+    }
+
+    pub(crate) fn global_to_constrained_map(&self) -> &[Option<usize>] {
+        &self.global_to_constrained
     }
 
     /// Returns `true` if any element in the model contributes stiffness to `global_dof`.
@@ -626,6 +639,220 @@ pub fn assemble_geometric_stiffness(
     Ok(kg_global)
 }
 
+/// Assembles the global elastic stiffness matrix `K` (`n_dof x n_dof`) directly in CSR format
+/// without allocating a dense `n_dof x n_dof` buffer.
+pub fn assemble_stiffness_csr(
+    model: &StructuralModel,
+    dof_map: &GlobalDofMap,
+) -> Result<SparseCsrMatrix, FemrError> {
+    let n_dof = dof_map.n_dof();
+    let mut builder = CsrBuilder::new(n_dof, n_dof);
+
+    for element in model.elements.values() {
+        match element.kind {
+            ElementKind::Beam2 {
+                nodes: [n0, n1],
+                section,
+                material,
+                ref_vector,
+                timoshenko,
+            } => {
+                let p0 = node_coords(model, n0)?;
+                let p1 = node_coords(model, n1)?;
+                let mat = get_material(model, material)?;
+                let beam_sec = get_beam_section(model, section, element.id)?;
+                let k_el = beam_global_stiffness(p0, p1, ref_vector, beam_sec, mat, timoshenko)?;
+                let dofs = beam_dof_indices(dof_map, [n0, n1])?;
+                builder.scatter_element(&dofs, &k_el);
+            }
+            ElementKind::Shell4 {
+                nodes,
+                section,
+                material,
+            } => {
+                let coords = [
+                    node_coords(model, nodes[0])?,
+                    node_coords(model, nodes[1])?,
+                    node_coords(model, nodes[2])?,
+                    node_coords(model, nodes[3])?,
+                ];
+                let mat = get_material(model, material)?;
+                let shell_sec = get_shell_section(model, section, element.id)?;
+                let k_el = shell4_global_stiffness(coords, shell_sec, mat)?;
+                let dofs = shell4_dof_indices(dof_map, nodes)?;
+                builder.scatter_element(&dofs, &k_el);
+            }
+            ElementKind::Hex8 { nodes, material } => {
+                let coords = [
+                    node_coords(model, nodes[0])?,
+                    node_coords(model, nodes[1])?,
+                    node_coords(model, nodes[2])?,
+                    node_coords(model, nodes[3])?,
+                    node_coords(model, nodes[4])?,
+                    node_coords(model, nodes[5])?,
+                    node_coords(model, nodes[6])?,
+                    node_coords(model, nodes[7])?,
+                ];
+                let mat = get_material(model, material)?;
+                let k_el = hex8_stiffness(coords, mat)?;
+                let dofs = hex8_dof_indices(dof_map, nodes)?;
+                builder.scatter_element(&dofs, &k_el);
+            }
+        }
+    }
+
+    Ok(builder.build())
+}
+
+/// Assembles the global mass matrix `M` (`n_dof x n_dof`) directly in CSR format using
+/// `formulation`, including nodal lumped masses [`femr_core::Node::lumped_mass_kg`].
+pub fn assemble_mass_csr(
+    model: &StructuralModel,
+    dof_map: &GlobalDofMap,
+    formulation: MassFormulation,
+) -> Result<SparseCsrMatrix, FemrError> {
+    let n_dof = dof_map.n_dof();
+    let mut builder = CsrBuilder::new(n_dof, n_dof);
+
+    for element in model.elements.values() {
+        let rho = get_material(model, element.kind.material_id())?.density_kg_m3();
+        match element.kind {
+            ElementKind::Beam2 {
+                nodes: [n0, n1],
+                section,
+                ref_vector,
+                ..
+            } => {
+                let p0 = node_coords(model, n0)?;
+                let p1 = node_coords(model, n1)?;
+                let beam_sec = get_beam_section(model, section, element.id)?;
+                let m_el = match formulation {
+                    MassFormulation::Consistent => {
+                        beam_global_mass(p0, p1, ref_vector, beam_sec, rho)?
+                    }
+                    MassFormulation::Lumped => {
+                        let (frame, len) = beam_local_frame(p0, p1, ref_vector)?;
+                        let m_local = beam_lumped_mass_local(len, beam_sec, rho);
+                        rotate_block_diagonal_12(&frame, &m_local)
+                    }
+                };
+                let dofs = beam_dof_indices(dof_map, [n0, n1])?;
+                builder.scatter_element(&dofs, &m_el);
+            }
+            ElementKind::Shell4 { nodes, section, .. } => {
+                let coords = [
+                    node_coords(model, nodes[0])?,
+                    node_coords(model, nodes[1])?,
+                    node_coords(model, nodes[2])?,
+                    node_coords(model, nodes[3])?,
+                ];
+                let shell_sec = get_shell_section(model, section, element.id)?;
+                let m_cons = shell4_global_mass(coords, shell_sec, rho)?;
+                let m_el = match formulation {
+                    MassFormulation::Consistent => m_cons,
+                    MassFormulation::Lumped => lump_mass_hrz(&m_cons, 6),
+                };
+                let dofs = shell4_dof_indices(dof_map, nodes)?;
+                builder.scatter_element(&dofs, &m_el);
+            }
+            ElementKind::Hex8 { nodes, .. } => {
+                let coords = [
+                    node_coords(model, nodes[0])?,
+                    node_coords(model, nodes[1])?,
+                    node_coords(model, nodes[2])?,
+                    node_coords(model, nodes[3])?,
+                    node_coords(model, nodes[4])?,
+                    node_coords(model, nodes[5])?,
+                    node_coords(model, nodes[6])?,
+                    node_coords(model, nodes[7])?,
+                ];
+                let m_cons = hex8_consistent_mass(coords, rho)?;
+                let m_el = match formulation {
+                    MassFormulation::Consistent => m_cons,
+                    MassFormulation::Lumped => lump_mass_hrz(&m_cons, 3),
+                };
+                let dofs = hex8_dof_indices(dof_map, nodes)?;
+                builder.scatter_element(&dofs, &m_el);
+            }
+        }
+    }
+
+    for (&node_id, node) in &model.nodes {
+        let dofs = dof_map.node_dofs(node_id)?;
+        for (local_d, &g) in dofs.iter().enumerate() {
+            builder.add_entry(g, g, node.lumped_mass_kg[local_d]);
+        }
+    }
+
+    Ok(builder.build())
+}
+
+/// Assembles the global geometric stiffness matrix `K_g` (`n_dof x n_dof`) directly in CSR format
+/// from beam element axial forces (`> 0` tension, `< 0` compression).
+pub fn assemble_geometric_stiffness_csr(
+    model: &StructuralModel,
+    dof_map: &GlobalDofMap,
+    axial_forces: &BTreeMap<ElementId, f64>,
+) -> Result<SparseCsrMatrix, FemrError> {
+    for (&elem_id, &axial) in axial_forces {
+        if !model.elements.contains_key(&elem_id) {
+            return Err(FemrError::ElementNotFound(elem_id));
+        }
+        if !axial.is_finite() {
+            return Err(FemrError::InvalidParameter(format!(
+                "axial force for element {elem_id} must be finite, got {axial}"
+            )));
+        }
+    }
+
+    let n_dof = dof_map.n_dof();
+    let mut builder = CsrBuilder::new(n_dof, n_dof);
+
+    for element in model.elements.values() {
+        if let ElementKind::Beam2 {
+            nodes: [n0, n1],
+            ref_vector,
+            ..
+        } = element.kind
+        {
+            let axial = axial_forces.get(&element.id).copied().unwrap_or(0.0);
+            if axial == 0.0 {
+                continue;
+            }
+            let p0 = node_coords(model, n0)?;
+            let p1 = node_coords(model, n1)?;
+            let kg_el = beam_global_geometric_stiffness(p0, p1, ref_vector, axial)?;
+            let dofs = beam_dof_indices(dof_map, [n0, n1])?;
+            builder.scatter_element(&dofs, &kg_el);
+        }
+    }
+
+    Ok(builder.build())
+}
+
+/// Assembles the global elastic stiffness matrix `K` directly into a `numr::sparse::CsrData<R>`
+/// on `device` with precision `dtype`.
+pub fn assemble_stiffness_csr_numr<R: Runtime<DType = DType>>(
+    model: &StructuralModel,
+    dof_map: &GlobalDofMap,
+    dtype: DType,
+    device: &R::Device,
+) -> Result<CsrData<R>, FemrError> {
+    assemble_stiffness_csr(model, dof_map)?.to_numr_csr::<R>(dtype, device)
+}
+
+/// Assembles the global mass matrix `M` directly into a `numr::sparse::CsrData<R>`
+/// on `device` with precision `dtype`.
+pub fn assemble_mass_csr_numr<R: Runtime<DType = DType>>(
+    model: &StructuralModel,
+    dof_map: &GlobalDofMap,
+    formulation: MassFormulation,
+    dtype: DType,
+    device: &R::Device,
+) -> Result<CsrData<R>, FemrError> {
+    assemble_mass_csr(model, dof_map, formulation)?.to_numr_csr::<R>(dtype, device)
+}
+
 /// Assembles the consistent global nodal load vector `F` (`n_dof`) from `load_case`
 /// (nodal loads, beam distributed loads, and gravitational self-weight).
 pub fn assemble_load_vector(
@@ -684,7 +911,7 @@ pub fn assemble_load_vector(
             }
         }
         if gx != 0.0 || gy != 0.0 || gz != 0.0 {
-            let m_cons = assemble_mass(model, dof_map, MassFormulation::Consistent)?;
+            let m_cons = assemble_mass_csr(model, dof_map, MassFormulation::Consistent)?;
             let n_nodes = dof_map.n_nodes();
             let mut g_vec = vec![0.0_f64; n_dof];
             for node_idx in 0..n_nodes {
@@ -693,13 +920,9 @@ pub fn assemble_load_vector(
                 g_vec[base + 1] = gy;
                 g_vec[base + 2] = gz;
             }
-            for (r, f_r) in f_global.iter_mut().enumerate() {
-                let row_off = r * n_dof;
-                let mut sum = 0.0_f64;
-                for (c, &g_c) in g_vec.iter().enumerate() {
-                    sum += m_cons[row_off + c] * g_c;
-                }
-                *f_r += sum;
+            let f_grav = m_cons.spmv(&g_vec)?;
+            for (f_r, fg_r) in f_global.iter_mut().zip(f_grav.iter()) {
+                *f_r += *fg_r;
             }
         }
     }

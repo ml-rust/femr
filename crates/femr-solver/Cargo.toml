@@ -11,7 +11,7 @@ publish.workspace = true
 [dependencies]
 femr-core = { workspace = true }
 femr-elements = { workspace = true }
-numr = { workspace = true }
+numr = { workspace = true, features = ["sparse"] }
 thiserror = { workspace = true }
 
 [features]

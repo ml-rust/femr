@@ -8,14 +8,18 @@ mod tensor_bridge;
 pub mod assembly;
 pub mod modal;
 pub mod pdelta;
+pub mod sparse;
 pub mod static_solver;
 
 pub use assembly::{
     AssembledSystem, GlobalDofMap, MassFormulation, SystemPartition, assemble_geometric_stiffness,
-    assemble_load_vector, assemble_mass, assemble_stiffness, assemble_system,
+    assemble_geometric_stiffness_csr, assemble_load_vector, assemble_mass, assemble_mass_csr,
+    assemble_mass_csr_numr, assemble_stiffness, assemble_stiffness_csr,
+    assemble_stiffness_csr_numr, assemble_system,
 };
 pub use modal::{
     ModalConfig, ModalSolution, ModeShape, solve_modal, solve_modal_analysis, solve_modal_cpu,
+    solve_modal_sparse, solve_modal_sparse_cpu,
 };
 pub use numr::dtype::DType;
 pub use numr::runtime::Runtime;
@@ -27,6 +31,8 @@ pub use numr::runtime::wgpu::{WgpuClient, WgpuDevice, WgpuRuntime};
 pub use pdelta::{
     PDeltaConfig, PDeltaSolution, solve_pdelta, solve_pdelta_cpu, solve_pdelta_with_prescribed,
 };
+pub use sparse::{SPARSE_DOF_THRESHOLD, SparseCsrMatrix};
 pub use static_solver::{
-    SolverConfig, StaticSolution, solve_static, solve_static_cpu, solve_static_with_prescribed,
+    SolverConfig, StaticSolution, solve_static, solve_static_cpu, solve_static_sparse,
+    solve_static_sparse_cpu, solve_static_sparse_with_prescribed, solve_static_with_prescribed,
 };

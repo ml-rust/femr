@@ -12,7 +12,7 @@ repository = "https://github.com/ml-rust/femr"
 publish = true
 
 [workspace.dependencies]
-numr = { version = "1.0", default-features = false }
+numr = { version = "1.1", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2.0"

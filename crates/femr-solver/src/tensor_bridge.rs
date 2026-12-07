@@ -1,11 +1,14 @@
 //! Internal bridge between host `f64` assembly buffers and generic `numr` tensors.
 
 use femr_core::FemrError;
+use numr::algorithm::iterative::{CgOptions, IterativeSolvers, PreconditionerType};
 use numr::algorithm::linalg::LinearAlgebraAlgorithms;
 use numr::dtype::DType;
 use numr::ops::{BinaryOps, MatmulOps, ScalarOps, TensorOps};
 use numr::runtime::{Runtime, RuntimeClient};
 use numr::tensor::Tensor;
+
+use crate::sparse::SparseCsrMatrix;
 
 pub(crate) fn map_numr_err(err: numr::error::Error) -> FemrError {
     FemrError::InvalidParameter(format!("numr error: {err}"))
@@ -114,6 +117,105 @@ where
         .map_err(map_numr_err)?;
 
     let u_f = tensor_to_f64(&x_t)?;
+    check_all_finite(&u_f, "displacement solution")?;
+    Ok(u_f)
+}
+
+pub(crate) fn solve_partitioned_sparse_numr<R>(
+    client: &R::Client,
+    k_ff: &SparseCsrMatrix,
+    k_fc: &SparseCsrMatrix,
+    f_f: &[f64],
+    u_c: &[f64],
+    dtype: DType,
+) -> Result<Vec<f64>, FemrError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: IterativeSolvers<R>,
+{
+    check_float_dtype::<R>(dtype)?;
+    let n_free = k_ff.nrows;
+    if n_free == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut rhs_f = f_f.to_vec();
+    let has_prescribed = !u_c.is_empty() && u_c.iter().any(|&v| v != 0.0);
+    if has_prescribed {
+        let kfc_uc = k_fc.spmv(u_c)?;
+        for (rhs_i, &k_i) in rhs_f.iter_mut().zip(kfc_uc.iter()) {
+            *rhs_i -= k_i;
+        }
+    }
+
+    let rhs_norm_sq: f64 = rhs_f.iter().map(|&v| v * v).sum();
+    if rhs_norm_sq == 0.0 {
+        return Ok(vec![0.0_f64; n_free]);
+    }
+
+    let diag = k_ff.diagonal()?;
+    let mut inv_sqrt_diag = Vec::with_capacity(n_free);
+    for (i, &d) in diag.iter().enumerate() {
+        if !(d.is_finite() && d > 0.0) {
+            return Err(FemrError::InvalidParameter(format!(
+                "stiffness diagonal at free DOF {i} must be positive and finite for sparse CG, got {d}"
+            )));
+        }
+        inv_sqrt_diag.push(d.sqrt().recip());
+    }
+
+    let k_scaled = k_ff.symmetric_scale(&inv_sqrt_diag)?;
+    let rhs_scaled: Vec<f64> = rhs_f
+        .iter()
+        .zip(inv_sqrt_diag.iter())
+        .map(|(&r, &s)| r * s)
+        .collect();
+
+    let device = client.device();
+    let k_csr = k_scaled.to_numr_csr::<R>(dtype, device)?;
+    let rhs_t = tensor_from_f64::<R>(&rhs_scaled, &[n_free], dtype, device)?;
+
+    let (rtol, atol) = if dtype == DType::F32 {
+        (1e-5, 1e-7)
+    } else {
+        (1e-12, 1e-15)
+    };
+    let max_iter = (n_free * 8).max(2000);
+
+    let ic0_opts = CgOptions {
+        max_iter,
+        rtol,
+        atol,
+        preconditioner: PreconditionerType::Ic0,
+    };
+    let cg_res = match client.cg(&k_csr, &rhs_t, None, ic0_opts) {
+        Ok(res) if res.converged => res,
+        _ => {
+            let jacobi_opts = CgOptions {
+                max_iter,
+                rtol,
+                atol,
+                preconditioner: PreconditionerType::Jacobi,
+            };
+            client
+                .cg(&k_csr, &rhs_t, None, jacobi_opts)
+                .map_err(map_numr_err)?
+        }
+    };
+
+    if !cg_res.converged {
+        return Err(FemrError::InvalidParameter(format!(
+            "sparse CG solver failed to converge in {} iterations (residual_norm = {:.3e})",
+            cg_res.iterations, cg_res.residual_norm
+        )));
+    }
+
+    let y = tensor_to_f64(&cg_res.solution)?;
+    let u_f: Vec<f64> = y
+        .iter()
+        .zip(inv_sqrt_diag.iter())
+        .map(|(&yi, &s)| yi * s)
+        .collect();
     check_all_finite(&u_f, "displacement solution")?;
     Ok(u_f)
 }

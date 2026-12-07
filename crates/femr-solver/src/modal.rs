@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::f64::consts::PI;
 
 use femr_core::{FemrError, NodeId, StructuralModel};
+use numr::algorithm::iterative::{IterativeSolvers, SparseEigOptions, WhichEigenvalues};
 use numr::algorithm::linalg::LinearAlgebraAlgorithms;
 use numr::dtype::DType;
 use numr::ops::{BinaryOps, MatmulOps, ScalarOps, TensorOps};
@@ -11,7 +12,11 @@ use numr::runtime::cpu::{CpuDevice, CpuRuntime};
 use numr::runtime::{Runtime, RuntimeClient};
 use numr::tensor::Tensor;
 
-use crate::assembly::{GlobalDofMap, MassFormulation, assemble_mass, assemble_stiffness};
+use crate::assembly::{
+    GlobalDofMap, MassFormulation, assemble_mass, assemble_mass_csr, assemble_stiffness,
+    assemble_stiffness_csr,
+};
+use crate::sparse::{SPARSE_DOF_THRESHOLD, SparseCsrMatrix};
 use crate::tensor_bridge::{
     check_all_finite, check_float_dtype, map_numr_err, tensor_from_f64, tensor_to_f64,
 };
@@ -69,9 +74,12 @@ pub struct ModalSolution {
     pub cumulative_mass_participation: [f64; 6],
 }
 
-/// Solves the generalized symmetric eigenproblem `K_ff phi = omega^2 M_ff phi` on `client`
-/// using Cholesky reduction `M = L L^T`, symmetric Jacobi decomposition on `L^{-1} K L^{-T}`,
-/// backward triangular recovery `phi = L^{-T} y`, and mass-normalization `phi^T M_ff phi = 1.0`.
+/// Solves the generalized symmetric eigenproblem `K_ff phi = omega^2 M_ff phi` on `client`.
+///
+/// Models with `n_dof <= SPARSE_DOF_THRESHOLD` use Cholesky reduction `M = L L^T` and symmetric
+/// Jacobi eigendecomposition. Models with `n_dof > SPARSE_DOF_THRESHOLD` automatically route
+/// through sparse CSR assembly and shift-invert generalized Lanczos
+/// (`IterativeSolvers::sparse_eig_generalized_symmetric`) with zero dense `O(n_dof^2)` allocation.
 pub fn solve_modal<R>(
     client: &R::Client,
     model: &StructuralModel,
@@ -79,7 +87,7 @@ pub fn solve_modal<R>(
 ) -> Result<ModalSolution, FemrError>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
 {
     check_float_dtype::<R>(config.dtype)?;
     if config.num_modes == 0 {
@@ -101,6 +109,10 @@ where
         return Err(FemrError::InvalidParameter(
             "structural model has zero free degrees of freedom".to_string(),
         ));
+    }
+
+    if dof_map.n_dof() > SPARSE_DOF_THRESHOLD {
+        return solve_modal_sparse_inner::<R>(client, model, &dof_map, config);
     }
 
     let k_global = assemble_stiffness(model, &dof_map)?;
@@ -297,7 +309,7 @@ pub fn solve_modal_analysis<R>(
 ) -> Result<ModalSolution, FemrError>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
 {
     solve_modal::<R>(client, model, config)
 }
@@ -310,6 +322,232 @@ pub fn solve_modal_cpu(
     let device = CpuDevice::new();
     let client = CpuRuntime::default_client(&device);
     solve_modal::<CpuRuntime>(&client, model, config)
+}
+
+/// Solves the generalized symmetric eigenproblem `K_ff phi = omega^2 M_ff phi` unconditionally
+/// using sparse CSR assembly and shift-invert generalized Lanczos with zero dense `O(n_dof^2)`
+/// allocation.
+pub fn solve_modal_sparse<R>(
+    client: &R::Client,
+    model: &StructuralModel,
+    config: &ModalConfig,
+) -> Result<ModalSolution, FemrError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: IterativeSolvers<R>,
+{
+    check_float_dtype::<R>(config.dtype)?;
+    if config.num_modes == 0 {
+        return Err(FemrError::InvalidParameter(
+            "modal num_modes must be >= 1".to_string(),
+        ));
+    }
+    model.validate()?;
+    if model.elements.is_empty() {
+        return Err(FemrError::InvalidParameter(
+            "structural model contains no elements".to_string(),
+        ));
+    }
+
+    let dof_map = GlobalDofMap::from_model(model)?;
+    if dof_map.n_free() == 0 {
+        return Err(FemrError::InvalidParameter(
+            "structural model has zero free degrees of freedom".to_string(),
+        ));
+    }
+
+    solve_modal_sparse_inner::<R>(client, model, &dof_map, config)
+}
+
+/// Convenience wrapper running [`solve_modal_sparse`] on the default [`CpuRuntime`] client.
+pub fn solve_modal_sparse_cpu(
+    model: &StructuralModel,
+    config: &ModalConfig,
+) -> Result<ModalSolution, FemrError> {
+    let device = CpuDevice::new();
+    let client = CpuRuntime::default_client(&device);
+    solve_modal_sparse::<CpuRuntime>(&client, model, config)
+}
+
+fn solve_modal_sparse_inner<R>(
+    client: &R::Client,
+    model: &StructuralModel,
+    dof_map: &GlobalDofMap,
+    config: &ModalConfig,
+) -> Result<ModalSolution, FemrError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: IterativeSolvers<R>,
+{
+    let free = dof_map.free_dofs();
+    let n_free = free.len();
+
+    let k_global = assemble_stiffness_csr(model, dof_map)?;
+    let m_global = assemble_mass_csr(model, dof_map, config.mass_formulation)?;
+    let k_ff = k_global.extract_submatrix(free, dof_map.global_to_free_map(), n_free)?;
+    let m_ff = m_global.extract_submatrix(free, dof_map.global_to_free_map(), n_free)?;
+
+    let m_diag = m_ff.diagonal()?;
+    let mut n_m = 0_usize;
+    for (i, &diag) in m_diag.iter().enumerate() {
+        if !diag.is_finite() {
+            return Err(FemrError::InvalidParameter(format!(
+                "non-finite mass diagonal at free DOF {i}"
+            )));
+        }
+        if diag < 0.0 {
+            return Err(FemrError::InvalidParameter(format!(
+                "negative mass diagonal ({diag}) at free DOF {i}"
+            )));
+        }
+        if diag > 0.0 {
+            n_m += 1;
+        }
+    }
+    if n_m == 0 {
+        return Err(FemrError::InvalidParameter(
+            "mass matrix has no positive diagonal entries; specify positive material density or nodal lumped masses"
+                .to_string(),
+        ));
+    }
+
+    let k_diag = k_ff.diagonal()?;
+    let mut inv_sqrt_k = Vec::with_capacity(n_free);
+    for (i, &d) in k_diag.iter().enumerate() {
+        if !(d.is_finite() && d > 0.0) {
+            return Err(FemrError::InvalidParameter(format!(
+                "stiffness diagonal at free DOF {i} must be positive and finite for sparse modal analysis, got {d}"
+            )));
+        }
+        inv_sqrt_k.push(d.sqrt().recip());
+    }
+
+    let k_scaled = k_ff.symmetric_scale(&inv_sqrt_k)?;
+    let m_scaled_raw = m_ff.symmetric_scale(&inv_sqrt_k)?;
+    let m_scaled_diag = m_scaled_raw.diagonal()?;
+    let m_scale = m_scaled_diag.iter().copied().fold(0.0_f64, f64::max);
+    if !(m_scale.is_finite() && m_scale > 0.0) {
+        return Err(FemrError::InvalidParameter(
+            "scaled mass matrix has non-positive maximum diagonal".to_string(),
+        ));
+    }
+    let inv_sqrt_m_scale = vec![m_scale.sqrt().recip(); n_free];
+    let m_scaled = m_scaled_raw.symmetric_scale(&inv_sqrt_m_scale)?;
+
+    let device = client.device();
+    let k_csr = k_scaled.to_numr_csr::<R>(config.dtype, device)?;
+    let m_csr = m_scaled.to_numr_csr::<R>(config.dtype, device)?;
+
+    let k_req = config.num_modes.min(n_m);
+    let ncv = ((2 * k_req + 12).max(k_req + 2)).min(n_free);
+    let tol = if config.dtype == DType::F32 {
+        1e-4
+    } else {
+        1e-8
+    };
+    let eig_opts = SparseEigOptions {
+        max_iter: 200,
+        tol,
+        which: WhichEigenvalues::SmallestReal,
+        ncv: Some(ncv),
+    };
+
+    let eig = client
+        .sparse_eig_generalized_symmetric(&k_csr, &m_csr, k_req, 0.0, eig_opts)
+        .map_err(map_numr_err)?;
+
+    let eig_vals_scaled = tensor_to_f64(&eig.eigenvalues)?;
+    check_all_finite(&eig_vals_scaled, "sparse modal eigenvalues")?;
+    let eig_vecs = tensor_to_f64(&eig.eigenvectors)?;
+    check_all_finite(&eig_vecs, "sparse modal eigenvectors")?;
+    let k_actual = eig_vals_scaled.len();
+
+    let mut positive_pairs: Vec<(usize, f64)> = eig_vals_scaled
+        .iter()
+        .enumerate()
+        .filter_map(|(col, &lambda_scaled)| {
+            let lambda = lambda_scaled / m_scale;
+            if lambda > 0.0 && lambda.is_finite() {
+                Some((col, lambda))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    if positive_pairs.is_empty() {
+        return Err(FemrError::InvalidParameter(
+            "modal analysis found no positive eigenvalues; verify structural supports".to_string(),
+        ));
+    }
+
+    positive_pairs.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let keep = positive_pairs.len().min(config.num_modes);
+
+    let (m_r, total_free_mass) =
+        build_rigid_body_mass_products_sparse(model, dof_map, &m_ff, free)?;
+    let mut cumulative_mass_participation = [0.0_f64; 6];
+    let zeros_c = vec![0.0_f64; dof_map.n_constrained()];
+    let mut modes = Vec::with_capacity(keep);
+
+    for (mode_index, &(col_idx, lambda)) in positive_pairs.iter().take(keep).enumerate() {
+        let mut phi_free = Vec::with_capacity(n_free);
+        for (row, &scale) in inv_sqrt_k.iter().enumerate() {
+            phi_free.push(eig_vecs[row * k_actual + col_idx] * scale);
+        }
+
+        let gen_mass = m_ff.quadratic_form(&phi_free)?;
+        if !(gen_mass.is_finite() && gen_mass > 0.0) {
+            return Err(FemrError::InvalidParameter(format!(
+                "mode {mode_index} has non-positive generalized mass ({gen_mass})"
+            )));
+        }
+        let inv_sqrt_m = gen_mass.sqrt().recip();
+        for val in &mut phi_free {
+            *val *= inv_sqrt_m;
+        }
+
+        let mut participation_factors = [0.0_f64; 6];
+        let mut effective_mass = [0.0_f64; 6];
+        let mut mass_participation_ratio = [0.0_f64; 6];
+        for d in 0..6 {
+            let gamma = dot_slice(&phi_free, &m_r[d]);
+            let m_eff = gamma * gamma;
+            let ratio = if total_free_mass[d] > 0.0 {
+                m_eff / total_free_mass[d]
+            } else {
+                0.0
+            };
+            participation_factors[d] = gamma;
+            effective_mass[d] = m_eff;
+            mass_participation_ratio[d] = ratio;
+            cumulative_mass_participation[d] += ratio;
+        }
+
+        let full_phi = dof_map.assemble_full_displacements(&phi_free, &zeros_c)?;
+        let displacements = dof_map.vector_to_node_map(&full_phi);
+
+        let omega_rad_s = lambda.sqrt();
+        let frequency_hz = omega_rad_s / (2.0 * PI);
+        let period_s = 1.0 / frequency_hz;
+
+        modes.push(ModeShape {
+            mode_index,
+            frequency_hz,
+            period_s,
+            omega_rad_s,
+            displacements,
+            participation_factors,
+            effective_mass,
+            mass_participation_ratio,
+        });
+    }
+
+    Ok(ModalSolution {
+        modes,
+        total_free_mass,
+        cumulative_mass_participation,
+    })
 }
 
 fn partition_mass_dofs(m_ff: &[f64], n_free: usize) -> Result<(Vec<usize>, Vec<usize>), FemrError> {
@@ -431,12 +669,11 @@ fn dot_slice(a: &[f64], b: &[f64]) -> f64 {
     sum
 }
 
-fn build_rigid_body_mass_products(
+fn build_rigid_body_vectors(
     model: &StructuralModel,
     dof_map: &GlobalDofMap,
-    m_ff: &[f64],
     free: &[usize],
-) -> Result<([Vec<f64>; 6], [f64; 6]), FemrError> {
+) -> Result<[Vec<f64>; 6], FemrError> {
     let n_free = free.len();
     let mut r_vecs = [
         vec![0.0_f64; n_free],
@@ -480,6 +717,18 @@ fn build_rigid_body_mass_products(
         };
     }
 
+    Ok(r_vecs)
+}
+
+fn build_rigid_body_mass_products(
+    model: &StructuralModel,
+    dof_map: &GlobalDofMap,
+    m_ff: &[f64],
+    free: &[usize],
+) -> Result<([Vec<f64>; 6], [f64; 6]), FemrError> {
+    let n_free = free.len();
+    let r_vecs = build_rigid_body_vectors(model, dof_map, free)?;
+
     let mut m_r = [
         vec![0.0_f64; n_free],
         vec![0.0_f64; n_free],
@@ -499,6 +748,31 @@ fn build_rigid_body_mass_products(
             }
             *out = sum;
         }
+        total_free_mass[d] = dot_slice(&r_vecs[d], &m_r[d]);
+    }
+
+    Ok((m_r, total_free_mass))
+}
+
+fn build_rigid_body_mass_products_sparse(
+    model: &StructuralModel,
+    dof_map: &GlobalDofMap,
+    m_ff: &SparseCsrMatrix,
+    free: &[usize],
+) -> Result<([Vec<f64>; 6], [f64; 6]), FemrError> {
+    let r_vecs = build_rigid_body_vectors(model, dof_map, free)?;
+    let mut m_r: [Vec<f64>; 6] = [
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    ];
+    let mut total_free_mass = [0.0_f64; 6];
+
+    for d in 0..6 {
+        m_r[d] = m_ff.spmv(&r_vecs[d])?;
         total_free_mass[d] = dot_slice(&r_vecs[d], &m_r[d]);
     }
 
@@ -635,6 +909,95 @@ mod tests {
             ),
             Err(FemrError::InvalidParameter(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_modal_large_cantilever_matches_analytical_frequencies() -> Result<(), FemrError> {
+        use std::f64::consts::PI;
+
+        use super::solve_modal_sparse_cpu;
+        use crate::assembly::GlobalDofMap;
+        use crate::sparse::SPARSE_DOF_THRESHOLD;
+
+        // 120 Euler-Bernoulli beam elements -> 121 nodes -> n_dof = 726 > SPARSE_DOF_THRESHOLD (600).
+        let n_elems: u32 = 120;
+        let length = 6.0;
+        let sec = BeamSection::rectangular(0.20, 0.30)?;
+        let mat = Material::steel_s355(MaterialId(1));
+        let e = 210.0e9;
+        let rho = 7_850.0;
+
+        let mut model = StructuralModel::new();
+        model.add_material(mat)?;
+        model.add_section(Section::beam(SectionId(1), "Rect", sec)?)?;
+        for i in 0..=n_elems {
+            let x = length * f64::from(i) / f64::from(n_elems);
+            let nid = NodeId(i + 1);
+            if i == 0 {
+                model.add_node(Node::with_restraint(nid, [x, 0.0, 0.0], DofMask::fixed()))?;
+            } else {
+                model.add_node(Node::new(nid, [x, 0.0, 0.0]))?;
+            }
+        }
+        for i in 0..n_elems {
+            model.add_element(Element::new(
+                ElementId(i + 1),
+                ElementKind::Beam2 {
+                    nodes: [NodeId(i + 1), NodeId(i + 2)],
+                    section: SectionId(1),
+                    material: MaterialId(1),
+                    ref_vector: None,
+                    timoshenko: false,
+                },
+            ))?;
+        }
+
+        let dof_map = GlobalDofMap::from_model(&model)?;
+        assert!(dof_map.n_dof() > SPARSE_DOF_THRESHOLD);
+
+        let cfg = ModalConfig {
+            num_modes: 4,
+            mass_formulation: MassFormulation::Consistent,
+            ..ModalConfig::default()
+        };
+
+        // Automatic sparse routing via solve_modal_cpu above SPARSE_DOF_THRESHOLD.
+        let sol_auto = solve_modal_cpu(&model, &cfg)?;
+        // Explicit sparse entrypoint.
+        let sol_sparse = solve_modal_sparse_cpu(&model, &cfg)?;
+
+        // Analytical Euler-Bernoulli cantilever bending frequencies:
+        // f_k = (beta_k L)^2 / (2 pi L^2) * sqrt(E I / (rho A))
+        let beta1_l = 1.875_104_068_711_961_f64;
+        let beta2_l = 4.694_091_132_974_174_f64;
+        let f1_weak = (beta1_l * beta1_l) / (2.0 * PI * length * length)
+            * (e * sec.iz_m4 / (rho * sec.area_m2)).sqrt();
+        let f1_strong = (beta1_l * beta1_l) / (2.0 * PI * length * length)
+            * (e * sec.iy_m4 / (rho * sec.area_m2)).sqrt();
+        let f2_weak = (beta2_l * beta2_l) / (2.0 * PI * length * length)
+            * (e * sec.iz_m4 / (rho * sec.area_m2)).sqrt();
+        let f2_strong = (beta2_l * beta2_l) / (2.0 * PI * length * length)
+            * (e * sec.iy_m4 / (rho * sec.area_m2)).sqrt();
+
+        let expected = [f1_weak, f1_strong, f2_weak, f2_strong];
+
+        for sol in [&sol_auto, &sol_sparse] {
+            assert_eq!(sol.modes.len(), 4);
+            for (mode, &f_exp) in sol.modes.iter().zip(expected.iter()) {
+                let rel_err = (mode.frequency_hz - f_exp).abs() / f_exp;
+                assert!(
+                    rel_err < 0.01,
+                    "mode {} freq {:.4} Hz vs analytical {:.4} Hz (rel_err {:.4e})",
+                    mode.mode_index,
+                    mode.frequency_hz,
+                    f_exp,
+                    rel_err
+                );
+            }
+            assert!(sol.cumulative_mass_participation[1] > 0.75);
+            assert!(sol.cumulative_mass_participation[2] > 0.75);
+        }
         Ok(())
     }
 }
