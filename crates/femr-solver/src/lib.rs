@@ -6,6 +6,7 @@
 mod tensor_bridge;
 
 pub mod assembly;
+pub mod ldlt;
 pub mod modal;
 pub mod pdelta;
 pub mod sparse;
@@ -16,6 +17,10 @@ pub use assembly::{
     assemble_geometric_stiffness_csr, assemble_load_vector, assemble_mass, assemble_mass_csr,
     assemble_mass_csr_numr, assemble_stiffness, assemble_stiffness_csr,
     assemble_stiffness_csr_numr, assemble_system,
+};
+pub use ldlt::{
+    LdltConfig, LdltFactorization, factorize_symmetric_ldlt, solve_symmetric_ldlt,
+    solve_symmetric_ldlt_with_config,
 };
 pub use modal::{
     ModalConfig, ModalSolution, ModeShape, solve_modal, solve_modal_analysis, solve_modal_cpu,

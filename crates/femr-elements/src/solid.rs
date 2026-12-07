@@ -160,6 +160,107 @@ pub fn hex8_stiffness(
     Ok(k)
 }
 
+/// Computes the `24x24` stiffness matrix for an 8-node hexahedral 3D solid element using
+/// the Hughes (1980) `B-bar` volumetric-deviatoric split (`2x2x2` Gauss-Legendre integration).
+///
+/// Replaces the pointwise volumetric strain-displacement operator `B_vol(xi, eta, zeta)` with
+/// its volume-averaged counterpart `B_bar_vol = (1 / V) * int B_vol dV`, eliminating volumetric
+/// locking in nearly incompressible bending (`nu -> 0.5`) while preserving exact constant-strain
+/// patch tests, all six rigid-body modes, and full rank (`18`) with no hourglass modes.
+///
+/// Rejects inverted, coplanar, or degenerate hexahedra with [`FemrError::DegenerateGeometry`].
+pub fn hex8_stiffness_bbar(
+    coords: [[f64; 3]; 8],
+    material: &Material,
+) -> Result<[[f64; 24]; 24], FemrError> {
+    check_coords_finite(&coords, "hex8 node coordinates")?;
+    let d = hex8_elasticity_matrix(material)?;
+    let vol_scale = hex8_volume_scale(&coords)?;
+    let gp = gauss_points_2();
+
+    // Pass 1: evaluate Jacobian determinants and shape gradients at all 8 Gauss points
+    // and compute the volume-averaged gradients grad_bar[a] = (1 / V) * int grad(N_a) dV.
+    let mut dets = [0.0_f64; 8];
+    let mut grads = [[[0.0_f64; 3]; 8]; 8];
+    let mut grad_bar = [[0.0_f64; 3]; 8];
+    let mut volume = 0.0_f64;
+
+    let mut gp_idx = 0_usize;
+    for &xi in &gp {
+        for &eta in &gp {
+            for &zeta in &gp {
+                let (det_j, _, grad) = hex8_shape_derivatives(&coords, [xi, eta, zeta], vol_scale)?;
+                dets[gp_idx] = det_j;
+                grads[gp_idx] = grad;
+                volume += det_j;
+                for (gb, g) in grad_bar.iter_mut().zip(grad.iter()) {
+                    gb[0] += g[0] * det_j;
+                    gb[1] += g[1] * det_j;
+                    gb[2] += g[2] * det_j;
+                }
+                gp_idx += 1;
+            }
+        }
+    }
+
+    let inv_vol = 1.0 / volume;
+    for gb in &mut grad_bar {
+        gb[0] *= inv_vol;
+        gb[1] *= inv_vol;
+        gb[2] *= inv_vol;
+    }
+
+    // Pass 2: assemble K = sum_g B_bar_g^T * D * B_bar_g * det_j_g.
+    let mut k = [[0.0_f64; 24]; 24];
+    for g_idx in 0..8 {
+        let det_j = dets[g_idx];
+        let grad = &grads[g_idx];
+        let mut b_bar = [[0.0_f64; 24]; 6];
+
+        for a in 0..8 {
+            let [dx, dy, dz] = grad[a];
+            let [dx_bar, dy_bar, dz_bar] = grad_bar[a];
+            let ddx = (dx_bar - dx) / 3.0;
+            let ddy = (dy_bar - dy) / 3.0;
+            let ddz = (dz_bar - dz) / 3.0;
+
+            let c = 3 * a;
+            b_bar[0][c] = dx + ddx;
+            b_bar[0][c + 1] = ddy;
+            b_bar[0][c + 2] = ddz;
+
+            b_bar[1][c] = ddx;
+            b_bar[1][c + 1] = dy + ddy;
+            b_bar[1][c + 2] = ddz;
+
+            b_bar[2][c] = ddx;
+            b_bar[2][c + 1] = ddy;
+            b_bar[2][c + 2] = dz + ddz;
+
+            b_bar[3][c] = dy;
+            b_bar[3][c + 1] = dx;
+            b_bar[4][c + 1] = dz;
+            b_bar[4][c + 2] = dy;
+            b_bar[5][c] = dz;
+            b_bar[5][c + 2] = dx;
+        }
+
+        let db = mul_6x24(&d, &b_bar);
+        for i in 0..24 {
+            for j in i..24 {
+                let mut sum = 0.0_f64;
+                for r in 0..6 {
+                    sum += b_bar[r][i] * db[r][j];
+                }
+                k[i][j] += sum * det_j;
+            }
+        }
+    }
+
+    symmetrize_from_upper(&mut k);
+    Ok(k)
+}
+
 /// Computes the `24x24` consistent mass matrix for an 8-node hexahedral 3D solid element via
 /// `2x2x2` Gauss-Legendre integration.
 pub fn hex8_consistent_mass(
@@ -284,7 +385,10 @@ fn mul_6x24(d: &[[f64; 6]; 6], b: &[[f64; 24]; 6]) -> [[f64; 24]; 6] {
 mod tests {
     use femr_core::{FemrError, Material, MaterialId, MaterialKind};
 
-    use super::{hex8_consistent_mass, hex8_elasticity_matrix, hex8_stiffness, hex8_volume};
+    use super::{
+        hex8_consistent_mass, hex8_elasticity_matrix, hex8_stiffness, hex8_stiffness_bbar,
+        hex8_volume,
+    };
     use crate::math::cross3;
 
     fn skewed_hex_coords() -> [[f64; 3]; 8] {
@@ -515,6 +619,246 @@ mod tests {
         let shear_energy = 0.5 * quad_form_24(&k, &u_shear);
         let exact_shear_energy = 0.5 * g * gamma * gamma * vol;
         assert!((shear_energy - exact_shear_energy).abs() / exact_shear_energy < 1e-11);
+        Ok(())
+    }
+
+    fn solve_banded_cholesky(
+        n: usize,
+        bw: usize,
+        upper_band: &mut [f64],
+        rhs: &[f64],
+    ) -> Result<Vec<f64>, FemrError> {
+        let stride = bw + 1;
+        // In-place Cholesky factorization U^T * U = A on upper banded storage
+        // where entry (i, j) with i <= j <= i + bw is stored at upper_band[i * stride + (j - i)].
+        for i in 0..n {
+            let mut diag = upper_band[i * stride];
+            let k_start = i.saturating_sub(bw);
+            for k in k_start..i {
+                let u_ki = upper_band[k * stride + (i - k)];
+                diag -= u_ki * u_ki;
+            }
+            if !(diag.is_finite() && diag > 0.0) {
+                return Err(FemrError::InvalidParameter(format!(
+                    "banded Cholesky non-positive pivot {diag} at row {i}"
+                )));
+            }
+            let u_ii = diag.sqrt();
+            upper_band[i * stride] = u_ii;
+
+            let j_end = (i + bw + 1).min(n);
+            for j in (i + 1)..j_end {
+                let mut sum = upper_band[i * stride + (j - i)];
+                let k_min = j.saturating_sub(bw);
+                for k in k_min..i {
+                    sum -= upper_band[k * stride + (i - k)] * upper_band[k * stride + (j - k)];
+                }
+                upper_band[i * stride + (j - i)] = sum / u_ii;
+            }
+        }
+
+        // Forward solve U^T * y = rhs.
+        let mut y = rhs.to_vec();
+        for i in 0..n {
+            let mut sum = y[i];
+            let k_start = i.saturating_sub(bw);
+            for k in k_start..i {
+                sum -= upper_band[k * stride + (i - k)] * y[k];
+            }
+            y[i] = sum / upper_band[i * stride];
+        }
+
+        // Backward solve U * x = y.
+        let mut x = y;
+        for i in (0..n).rev() {
+            let mut sum = x[i];
+            let j_end = (i + bw + 1).min(n);
+            for j in (i + 1)..j_end {
+                sum -= upper_band[i * stride + (j - i)] * x[j];
+            }
+            x[i] = sum / upper_band[i * stride];
+        }
+        Ok(x)
+    }
+
+    fn solve_cooks_membrane_hex8(
+        nx: usize,
+        ny: usize,
+        material: &Material,
+        use_bbar: bool,
+    ) -> Result<f64, FemrError> {
+        let ny_nodes = ny + 1;
+        let node_coords = |ix: usize, iy: usize, iz: usize| -> [f64; 3] {
+            let u = (ix as f64) / (nx as f64);
+            let v = (iy as f64) / (ny as f64);
+            let x = 48.0 * u;
+            let y_bot = 44.0 * u;
+            let y_top = 44.0 + 16.0 * u;
+            let y = y_bot + (y_top - y_bot) * v;
+            [x, y, iz as f64]
+        };
+
+        // Free DOFs: ux, uy for all nodes with ix >= 1 (ix == 0 clamped; uz == 0 everywhere for
+        // plane strain). Ordered by (ix, iy, iz, comp) for narrow bandwidth.
+        let dof_idx = |ix: usize, iy: usize, iz: usize, comp: usize| -> Option<usize> {
+            if ix == 0 || comp == 2 {
+                None
+            } else {
+                Some((((ix - 1) * ny_nodes + iy) * 2 + iz) * 2 + comp)
+            }
+        };
+
+        let n_free = nx * ny_nodes * 2 * 2;
+        let bw = (ny_nodes + 2) * 4;
+        let stride = bw + 1;
+        let mut k_band = vec![0.0_f64; n_free * stride];
+        let mut f = vec![0.0_f64; n_free];
+
+        for ix in 0..nx {
+            for iy in 0..ny {
+                let corners = [
+                    (ix, iy, 0),
+                    (ix + 1, iy, 0),
+                    (ix + 1, iy + 1, 0),
+                    (ix, iy + 1, 0),
+                    (ix, iy, 1),
+                    (ix + 1, iy, 1),
+                    (ix + 1, iy + 1, 1),
+                    (ix, iy + 1, 1),
+                ];
+                let mut coords = [[0.0_f64; 3]; 8];
+                let mut map = [None; 24];
+                for (a, &(cx, cy, cz)) in corners.iter().enumerate() {
+                    coords[a] = node_coords(cx, cy, cz);
+                    map[3 * a] = dof_idx(cx, cy, cz, 0);
+                    map[3 * a + 1] = dof_idx(cx, cy, cz, 1);
+                }
+
+                let ke = if use_bbar {
+                    hex8_stiffness_bbar(coords, material)?
+                } else {
+                    hex8_stiffness(coords, material)?
+                };
+
+                for (i, &gi_opt) in map.iter().enumerate() {
+                    let Some(gi) = gi_opt else { continue };
+                    for (j, &gj_opt) in map.iter().enumerate() {
+                        let Some(gj) = gj_opt else { continue };
+                        if gi <= gj {
+                            k_band[gi * stride + (gj - gi)] += ke[i][j];
+                        }
+                    }
+                }
+
+                // Uniform upward shear traction on right edge (total F_y = 1.0).
+                if ix + 1 == nx {
+                    let fy_node = 0.25 / (ny as f64);
+                    for &(cx, cy, cz) in
+                        &[(nx, iy, 0), (nx, iy + 1, 0), (nx, iy, 1), (nx, iy + 1, 1)]
+                    {
+                        if let Some(gy) = dof_idx(cx, cy, cz, 1) {
+                            f[gy] += fy_node;
+                        }
+                    }
+                }
+            }
+        }
+
+        let u = solve_banded_cholesky(n_free, bw, &mut k_band, &f)?;
+        // Return vertical deflection at right-edge midpoint (x = 48, y = 52).
+        let mid_iy = ny / 2;
+        let gy_mid = dof_idx(nx, mid_iy, 0, 1).ok_or_else(|| {
+            FemrError::InvalidParameter("midpoint DOF unexpectedly restrained".to_string())
+        })?;
+        Ok(u[gy_mid])
+    }
+
+    #[test]
+    fn hex8_bbar_preserves_rbm_and_constant_strain_patch_test() -> Result<(), FemrError> {
+        let coords = skewed_hex_coords();
+        let vol = hex8_volume(coords)?;
+        let steel = Material::steel_s355(MaterialId(1));
+        let k = hex8_stiffness_bbar(coords, &steel)?;
+        let max_k = max_abs_24(&k);
+
+        // Symmetry and 6 rigid-body modes.
+        for (i, row) in k.iter().enumerate() {
+            for (j, &k_ij) in row.iter().enumerate() {
+                assert!((k_ij - k[j][i]).abs() < 1e-13 * max_k);
+            }
+        }
+        for axis in 0..3 {
+            let mut u_trans = [0.0_f64; 24];
+            for a in 0..8 {
+                u_trans[3 * a + axis] = 1.0;
+            }
+            assert!(quad_form_24(&k, &u_trans).abs() < 1e-12 * max_k * 8.0);
+
+            let mut omega = [0.0_f64; 3];
+            omega[axis] = 1.0;
+            let mut u_rot = [0.0_f64; 24];
+            let mut norm_sq = 0.0_f64;
+            for (a, &pt) in coords.iter().enumerate() {
+                let d = cross3(omega, pt);
+                u_rot[3 * a] = d[0];
+                u_rot[3 * a + 1] = d[1];
+                u_rot[3 * a + 2] = d[2];
+                norm_sq += d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+            }
+            assert!(quad_form_24(&k, &u_rot).abs() < 1e-12 * max_k * norm_sq);
+        }
+
+        // Exact uniaxial constant-strain patch test on skewed hexahedron.
+        let e = 210.0e9;
+        let nu = 0.3;
+        let eps = 1e-3;
+        let mut u_uni = [0.0_f64; 24];
+        for (a, &[x, y, z]) in coords.iter().enumerate() {
+            u_uni[3 * a] = eps * x;
+            u_uni[3 * a + 1] = -nu * eps * y;
+            u_uni[3 * a + 2] = -nu * eps * z;
+        }
+        let energy = 0.5 * quad_form_24(&k, &u_uni);
+        let exact = 0.5 * e * eps * eps * vol;
+        assert!((energy - exact).abs() / exact < 1e-11);
+        Ok(())
+    }
+
+    #[test]
+    fn hex8_bbar_eliminates_volumetric_locking_on_cooks_membrane_nu_04999() -> Result<(), FemrError>
+    {
+        let nearly_incomp = Material::new(
+            MaterialId(99),
+            "NearlyIncompressible",
+            MaterialKind::Isotropic {
+                elastic_modulus_pa: 1.0,
+                poisson_ratio: 0.4999,
+                density_kg_m3: 1.0,
+                thermal_coeff_per_k: 0.0,
+            },
+        )?;
+
+        let tip_full_8 = solve_cooks_membrane_hex8(8, 8, &nearly_incomp, false)?;
+        let tip_bbar_8 = solve_cooks_membrane_hex8(8, 8, &nearly_incomp, true)?;
+        let tip_bbar_16 = solve_cooks_membrane_hex8(16, 16, &nearly_incomp, true)?;
+
+        // Plane-strain incompressible Cook's membrane reference (E = 1, nu -> 0.5, F = 1):
+        // converged midpoint tip deflection is 18.30 (full-Gauss Hex8 locks at ~5.35 on 8x8).
+        let ref_tip = 18.30;
+        assert!(
+            tip_full_8 < 0.35 * ref_tip,
+            "expected full-Gauss Hex8 to lock severely at nu=0.4999, got {tip_full_8}"
+        );
+        assert!(
+            tip_bbar_8 > 3.0 * tip_full_8,
+            "expected B-bar ({tip_bbar_8}) to dramatically outperform locked full-Gauss ({tip_full_8})"
+        );
+        let rel_err_16 = (tip_bbar_16 - ref_tip).abs() / ref_tip;
+        assert!(
+            rel_err_16 < 0.02,
+            "B-bar 16x16 tip deflection {tip_bbar_16} deviates from reference {ref_tip} by {:.2}%",
+            rel_err_16 * 100.0
+        );
         Ok(())
     }
 }
