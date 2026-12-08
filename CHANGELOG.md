@@ -7,6 +7,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-08
+
+### Added
+
+- `femr-core`, `femr-solver`: add `FemrError::Cancelled`, `SolveOptions { cancel }`, `StaticSolution::reaction_balance_residual`, and `*_with_options` static, modal, P-Delta, and LDLT solvers. Pass `SolveOptions` to cancel long solves and check reaction equilibrium.
+
 ## [0.2.0] - 2026-12-05
 
 ### Added
