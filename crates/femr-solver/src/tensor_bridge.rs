@@ -1,5 +1,7 @@
 //! Internal bridge between host `f64` assembly buffers and generic `numr` tensors.
 
+use std::sync::atomic::AtomicBool;
+
 use femr_core::FemrError;
 use numr::algorithm::iterative::{CgOptions, IterativeSolvers, PreconditionerType};
 use numr::algorithm::linalg::LinearAlgebraAlgorithms;
@@ -8,6 +10,7 @@ use numr::ops::{BinaryOps, MatmulOps, ScalarOps, TensorOps};
 use numr::runtime::{Runtime, RuntimeClient};
 use numr::tensor::Tensor;
 
+use crate::options::check_cancelled;
 use crate::sparse::SparseCsrMatrix;
 
 pub(crate) fn map_numr_err(err: numr::error::Error) -> FemrError {
@@ -128,11 +131,13 @@ pub(crate) fn solve_partitioned_sparse_numr<R>(
     f_f: &[f64],
     u_c: &[f64],
     dtype: DType,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Vec<f64>, FemrError>
 where
     R: Runtime<DType = DType>,
     R::Client: IterativeSolvers<R>,
 {
+    check_cancelled(cancel)?;
     check_float_dtype::<R>(dtype)?;
     let n_free = k_ff.nrows;
     if n_free == 0 {
@@ -182,6 +187,7 @@ where
     };
     let max_iter = (n_free * 8).max(2000);
 
+    check_cancelled(cancel)?;
     let ic0_opts = CgOptions {
         max_iter,
         rtol,
@@ -191,6 +197,7 @@ where
     let cg_res = match client.cg(&k_csr, &rhs_t, None, ic0_opts) {
         Ok(res) if res.converged => res,
         _ => {
+            check_cancelled(cancel)?;
             let jacobi_opts = CgOptions {
                 max_iter,
                 rtol,
@@ -202,6 +209,7 @@ where
                 .map_err(map_numr_err)?
         }
     };
+    check_cancelled(cancel)?;
 
     if !cg_res.converged {
         return Err(FemrError::InvalidParameter(format!(

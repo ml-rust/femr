@@ -14,6 +14,7 @@ use crate::assembly::{
     GlobalDofMap, assemble_geometric_stiffness, assemble_geometric_stiffness_csr,
     assemble_load_vector, assemble_stiffness, assemble_stiffness_csr,
 };
+use crate::options::SolveOptions;
 use crate::sparse::SPARSE_DOF_THRESHOLD;
 use crate::static_solver::{
     StaticSolution, solve_with_sparse_stiffness_matrix, solve_with_stiffness_matrix,
@@ -79,6 +80,31 @@ where
     R: Runtime<DType = DType>,
     R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
 {
+    solve_pdelta_with_options::<R>(
+        client,
+        model,
+        load_case,
+        prescribed,
+        config,
+        &SolveOptions::default(),
+    )
+}
+
+/// Solves geometric nonlinear P-Delta equilibrium `(K_ff + K_g_ff) u_f = F_f - (K_fc + K_g_fc) u_c`
+/// iteratively on `client` with optional prescribed displacements `u_c` and runtime [`SolveOptions`].
+pub fn solve_pdelta_with_options<R>(
+    client: &R::Client,
+    model: &StructuralModel,
+    load_case: &LoadCase,
+    prescribed: Option<&BTreeMap<NodeId, [Option<f64>; 6]>>,
+    config: &PDeltaConfig,
+    options: &SolveOptions,
+) -> Result<PDeltaSolution, FemrError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
+{
+    options.check_cancelled()?;
     check_float_dtype::<R>(config.dtype)?;
     if config.max_iterations == 0 {
         return Err(FemrError::InvalidParameter(
@@ -101,94 +127,89 @@ where
     let dof_map = GlobalDofMap::from_model(model)?;
     let f_global = assemble_load_vector(model, &dof_map, load_case)?;
     let u_c = dof_map.build_prescribed_vector(prescribed)?;
+    options.check_cancelled()?;
+    let cancel = options.cancel.as_deref();
 
     if dof_map.n_dof() > SPARSE_DOF_THRESHOLD {
         let k_elastic = assemble_stiffness_csr(model, &dof_map)?;
-        let (sol_0, mut u_prev) = solve_with_sparse_stiffness_matrix::<R>(
-            client,
-            model,
-            load_case,
-            &dof_map,
+        return run_pdelta_iterations(
             &k_elastic,
-            &f_global,
-            &u_c,
-            config.dtype,
-        )?;
-        let mut axial_forces = extract_beam_axial_forces(&sol_0.beam_end_forces);
-        let mut last_change = f64::INFINITY;
+            config.max_iterations,
+            config.displacement_tol,
+            options,
+            |k_mat| {
+                solve_with_sparse_stiffness_matrix::<R>(
+                    client,
+                    model,
+                    load_case,
+                    &dof_map,
+                    k_mat,
+                    &f_global,
+                    &u_c,
+                    config.dtype,
+                    cancel,
+                )
+            },
+            |k_base, axial_forces| {
+                let kg = assemble_geometric_stiffness_csr(model, &dof_map, axial_forces)?;
+                k_base.add(&kg)
+            },
+        );
+    }
 
-        for iter in 1..=config.max_iterations {
-            let kg = assemble_geometric_stiffness_csr(model, &dof_map, &axial_forces)?;
-            let k_tan = k_elastic.add(&kg)?;
-
-            let (sol, u_curr) = solve_with_sparse_stiffness_matrix::<R>(
+    let k_elastic = assemble_stiffness(model, &dof_map)?;
+    run_pdelta_iterations(
+        &k_elastic,
+        config.max_iterations,
+        config.displacement_tol,
+        options,
+        |k_mat| {
+            solve_with_stiffness_matrix::<R>(
                 client,
                 model,
                 load_case,
                 &dof_map,
-                &k_tan,
+                k_mat,
                 &f_global,
                 &u_c,
                 config.dtype,
-            )?;
-
-            let rel_change = relative_l2_change(&u_prev, &u_curr);
-            last_change = rel_change;
-            if rel_change < config.displacement_tol {
-                return Ok(PDeltaSolution {
-                    static_solution: sol,
-                    iterations: iter,
-                    max_relative_change: rel_change,
-                });
+                cancel,
+            )
+        },
+        |k_base, axial_forces| {
+            let mut k_tan = assemble_geometric_stiffness(model, &dof_map, axial_forces)?;
+            for (g, &ke) in k_tan.iter_mut().zip(k_base.iter()) {
+                *g += ke;
             }
+            Ok(k_tan)
+        },
+    )
+}
 
-            u_prev = u_curr;
-            axial_forces = extract_beam_axial_forces(&sol.beam_end_forces);
-        }
-
-        return Err(FemrError::InvalidParameter(format!(
-            "P-Delta analysis failed to converge in {} iterations (relative change {:.3e} >= tol {:.3e})",
-            config.max_iterations, last_change, config.displacement_tol
-        )));
-    }
-
-    let k_elastic = assemble_stiffness(model, &dof_map)?;
-
-    let (sol_0, mut u_prev) = solve_with_stiffness_matrix::<R>(
-        client,
-        model,
-        load_case,
-        &dof_map,
-        &k_elastic,
-        &f_global,
-        &u_c,
-        config.dtype,
-    )?;
+fn run_pdelta_iterations<K, FSolve, FTangent>(
+    k_elastic: &K,
+    max_iterations: usize,
+    displacement_tol: f64,
+    options: &SolveOptions,
+    mut solve_step: FSolve,
+    mut tangent_step: FTangent,
+) -> Result<PDeltaSolution, FemrError>
+where
+    FSolve: FnMut(&K) -> Result<(StaticSolution, Vec<f64>), FemrError>,
+    FTangent: FnMut(&K, &BTreeMap<ElementId, f64>) -> Result<K, FemrError>,
+{
+    let (sol_0, mut u_prev) = solve_step(k_elastic)?;
     let mut axial_forces = extract_beam_axial_forces(&sol_0.beam_end_forces);
     let mut last_change = f64::INFINITY;
 
-    for iter in 1..=config.max_iterations {
-        let kg = assemble_geometric_stiffness(model, &dof_map, &axial_forces)?;
-        let k_tan: Vec<f64> = k_elastic
-            .iter()
-            .zip(kg.iter())
-            .map(|(&ke, &kge)| ke + kge)
-            .collect();
-
-        let (sol, u_curr) = solve_with_stiffness_matrix::<R>(
-            client,
-            model,
-            load_case,
-            &dof_map,
-            &k_tan,
-            &f_global,
-            &u_c,
-            config.dtype,
-        )?;
+    for iter in 1..=max_iterations {
+        options.check_cancelled()?;
+        let k_tan = tangent_step(k_elastic, &axial_forces)?;
+        let (sol, u_curr) = solve_step(&k_tan)?;
 
         let rel_change = relative_l2_change(&u_prev, &u_curr);
         last_change = rel_change;
-        if rel_change < config.displacement_tol {
+        if rel_change < displacement_tol {
             return Ok(PDeltaSolution {
                 static_solution: sol,
                 iterations: iter,
@@ -201,8 +222,7 @@ where
     }
 
     Err(FemrError::InvalidParameter(format!(
-        "P-Delta analysis failed to converge in {} iterations (relative change {:.3e} >= tol {:.3e})",
-        config.max_iterations, last_change, config.displacement_tol
+        "P-Delta analysis failed to converge in {max_iterations} iterations (relative change {last_change:.3e} >= tol {displacement_tol:.3e})"
     )))
 }
 
@@ -212,9 +232,19 @@ pub fn solve_pdelta_cpu(
     load_case: &LoadCase,
     config: &PDeltaConfig,
 ) -> Result<PDeltaSolution, FemrError> {
+    solve_pdelta_cpu_with_options(model, load_case, config, &SolveOptions::default())
+}
+
+/// Convenience wrapper running [`solve_pdelta_with_options`] on the default [`CpuRuntime`] client.
+pub fn solve_pdelta_cpu_with_options(
+    model: &StructuralModel,
+    load_case: &LoadCase,
+    config: &PDeltaConfig,
+    options: &SolveOptions,
+) -> Result<PDeltaSolution, FemrError> {
     let device = CpuDevice::new();
     let client = CpuRuntime::default_client(&device);
-    solve_pdelta::<CpuRuntime>(&client, model, load_case, config)
+    solve_pdelta_with_options::<CpuRuntime>(&client, model, load_case, None, config, options)
 }
 
 fn extract_beam_axial_forces(

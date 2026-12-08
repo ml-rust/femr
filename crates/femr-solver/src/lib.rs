@@ -8,6 +8,7 @@ mod tensor_bridge;
 pub mod assembly;
 pub mod ldlt;
 pub mod modal;
+pub mod options;
 pub mod pdelta;
 pub mod sparse;
 pub mod static_solver;
@@ -19,12 +20,13 @@ pub use assembly::{
     assemble_stiffness_csr_numr, assemble_system,
 };
 pub use ldlt::{
-    LdltConfig, LdltFactorization, factorize_symmetric_ldlt, solve_symmetric_ldlt,
-    solve_symmetric_ldlt_with_config,
+    LdltConfig, LdltFactorization, factorize_symmetric_ldlt, factorize_symmetric_ldlt_with_options,
+    solve_symmetric_ldlt, solve_symmetric_ldlt_with_config, solve_symmetric_ldlt_with_options,
 };
 pub use modal::{
     ModalConfig, ModalSolution, ModeShape, solve_modal, solve_modal_analysis, solve_modal_cpu,
-    solve_modal_sparse, solve_modal_sparse_cpu,
+    solve_modal_cpu_with_options, solve_modal_sparse, solve_modal_sparse_cpu,
+    solve_modal_sparse_cpu_with_options, solve_modal_sparse_with_options, solve_modal_with_options,
 };
 pub use numr::dtype::DType;
 pub use numr::runtime::Runtime;
@@ -33,11 +35,15 @@ pub use numr::runtime::cpu::{CpuClient, CpuDevice, CpuRuntime};
 pub use numr::runtime::cuda::{CudaClient, CudaDevice, CudaRuntime};
 #[cfg(feature = "wgpu")]
 pub use numr::runtime::wgpu::{WgpuClient, WgpuDevice, WgpuRuntime};
+pub use options::{SolveOptions, check_cancelled};
 pub use pdelta::{
-    PDeltaConfig, PDeltaSolution, solve_pdelta, solve_pdelta_cpu, solve_pdelta_with_prescribed,
+    PDeltaConfig, PDeltaSolution, solve_pdelta, solve_pdelta_cpu, solve_pdelta_cpu_with_options,
+    solve_pdelta_with_options, solve_pdelta_with_prescribed,
 };
 pub use sparse::{SPARSE_DOF_THRESHOLD, SparseCsrMatrix};
 pub use static_solver::{
-    SolverConfig, StaticSolution, solve_static, solve_static_cpu, solve_static_sparse,
-    solve_static_sparse_cpu, solve_static_sparse_with_prescribed, solve_static_with_prescribed,
+    SolverConfig, StaticSolution, reaction_balance_residual, solve_static, solve_static_cpu,
+    solve_static_cpu_with_options, solve_static_sparse, solve_static_sparse_cpu,
+    solve_static_sparse_cpu_with_options, solve_static_sparse_with_options,
+    solve_static_sparse_with_prescribed, solve_static_with_options, solve_static_with_prescribed,
 };

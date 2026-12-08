@@ -34,6 +34,9 @@ pub enum FemrError {
     /// JSON serialization or deserialization failed.
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
+    /// Analysis or solver execution was cancelled via a cancellation flag.
+    #[error("operation cancelled")]
+    Cancelled,
 }
 
 pub(crate) fn check_finite(value: f64, field: &str) -> Result<(), FemrError> {
@@ -79,6 +82,7 @@ mod tests {
             FemrError::LoadCaseNotFound(LoadCaseId(5)),
             FemrError::DuplicateId("node 1".to_string()),
             FemrError::DegenerateGeometry("zero length".to_string()),
+            FemrError::Cancelled,
         ];
         for err in &errs {
             assert!(!err.to_string().is_empty());

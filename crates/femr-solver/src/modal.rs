@@ -16,6 +16,7 @@ use crate::assembly::{
     GlobalDofMap, MassFormulation, assemble_mass, assemble_mass_csr, assemble_stiffness,
     assemble_stiffness_csr,
 };
+use crate::options::SolveOptions;
 use crate::sparse::{SPARSE_DOF_THRESHOLD, SparseCsrMatrix};
 use crate::tensor_bridge::{
     check_all_finite, check_float_dtype, map_numr_err, tensor_from_f64, tensor_to_f64,
@@ -89,34 +90,33 @@ where
     R: Runtime<DType = DType>,
     R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
 {
-    check_float_dtype::<R>(config.dtype)?;
-    if config.num_modes == 0 {
-        return Err(FemrError::InvalidParameter(
-            "modal num_modes must be >= 1".to_string(),
-        ));
-    }
-    model.validate()?;
-    if model.elements.is_empty() {
-        return Err(FemrError::InvalidParameter(
-            "structural model contains no elements".to_string(),
-        ));
-    }
+    solve_modal_with_options::<R>(client, model, config, &SolveOptions::default())
+}
 
-    let dof_map = GlobalDofMap::from_model(model)?;
+/// Solves the generalized symmetric eigenproblem `K_ff phi = omega^2 M_ff phi` on `client`
+/// with runtime [`SolveOptions`] (including cooperative cancellation).
+pub fn solve_modal_with_options<R>(
+    client: &R::Client,
+    model: &StructuralModel,
+    config: &ModalConfig,
+    options: &SolveOptions,
+) -> Result<ModalSolution, FemrError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
+{
+    let dof_map = validate_modal_inputs::<R>(model, config, options)?;
     let free = dof_map.free_dofs();
     let n_free = free.len();
-    if n_free == 0 {
-        return Err(FemrError::InvalidParameter(
-            "structural model has zero free degrees of freedom".to_string(),
-        ));
-    }
 
     if dof_map.n_dof() > SPARSE_DOF_THRESHOLD {
-        return solve_modal_sparse_inner::<R>(client, model, &dof_map, config);
+        return solve_modal_sparse_inner::<R>(client, model, &dof_map, config, options);
     }
 
     let k_global = assemble_stiffness(model, &dof_map)?;
+    options.check_cancelled()?;
     let m_global = assemble_mass(model, &dof_map, config.mass_formulation)?;
+    options.check_cancelled()?;
     let k_ff = dof_map.extract_submatrix(&k_global, free, free)?;
     let m_ff = dof_map.extract_submatrix(&m_global, free, free)?;
 
@@ -153,13 +153,9 @@ where
         .map_err(map_numr_err)?
         .contiguous()
         .map_err(map_numr_err)?;
-    let a_t = a
-        .t()
-        .map_err(map_numr_err)?
-        .contiguous()
-        .map_err(map_numr_err)?;
+    let z_contig = z.contiguous().map_err(map_numr_err)?;
     let a_sym = client
-        .mul_scalar(&client.add(&a, &a_t).map_err(map_numr_err)?, 0.5)
+        .mul_scalar(&client.add(&a, &z_contig).map_err(map_numr_err)?, 0.5)
         .map_err(map_numr_err)?;
 
     let a_vals = tensor_to_f64(&a_sym)?;
@@ -172,12 +168,14 @@ where
         ));
     }
 
+    options.check_cancelled()?;
     let a_scaled = client
         .div_scalar(&a_sym.contiguous().map_err(map_numr_err)?, scale)
         .map_err(map_numr_err)?;
     let eig = client
         .eig_decompose_symmetric(&a_scaled.contiguous().map_err(map_numr_err)?)
         .map_err(map_numr_err)?;
+    options.check_cancelled()?;
 
     let u_upper = l
         .t()
@@ -208,26 +206,7 @@ where
         None => None,
     };
 
-    let mut positive_pairs: Vec<(usize, f64)> = eig_vals_scaled
-        .iter()
-        .enumerate()
-        .filter_map(|(col, &val)| {
-            let lambda = val * scale;
-            if lambda > 0.0 && lambda.is_finite() {
-                Some((col, lambda))
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    if positive_pairs.is_empty() {
-        return Err(FemrError::InvalidParameter(
-            "modal analysis found no positive eigenvalues; verify structural supports".to_string(),
-        ));
-    }
-
-    positive_pairs.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let positive_pairs = select_positive_modes(&eig_vals_scaled, |val| val * scale)?;
     let keep = positive_pairs.len().min(config.num_modes);
 
     let (m_r, total_free_mass) = build_rigid_body_mass_products(model, &dof_map, &m_ff, free)?;
@@ -237,6 +216,7 @@ where
     let mut modes = Vec::with_capacity(keep);
 
     for (mode_index, &(col_idx, lambda)) in positive_pairs.iter().take(keep).enumerate() {
+        options.check_cancelled()?;
         let mut phi_free = vec![0.0_f64; n_free];
         for (row, &free_idx) in m_idx.iter().enumerate() {
             phi_free[free_idx] = phi_m_data[row * n_m + col_idx];
@@ -248,50 +228,17 @@ where
         }
 
         let gen_mass = quadratic_form(&m_ff, &phi_free, n_free);
-        if !(gen_mass.is_finite() && gen_mass > 0.0) {
-            return Err(FemrError::InvalidParameter(format!(
-                "mode {mode_index} has non-positive generalized mass ({gen_mass})"
-            )));
-        }
-        let inv_sqrt_m = gen_mass.sqrt().recip();
-        for val in &mut phi_free {
-            *val *= inv_sqrt_m;
-        }
-
-        let mut participation_factors = [0.0_f64; 6];
-        let mut effective_mass = [0.0_f64; 6];
-        let mut mass_participation_ratio = [0.0_f64; 6];
-        for d in 0..6 {
-            let gamma = dot_slice(&phi_free, &m_r[d]);
-            let m_eff = gamma * gamma;
-            let ratio = if total_free_mass[d] > 0.0 {
-                m_eff / total_free_mass[d]
-            } else {
-                0.0
-            };
-            participation_factors[d] = gamma;
-            effective_mass[d] = m_eff;
-            mass_participation_ratio[d] = ratio;
-            cumulative_mass_participation[d] += ratio;
-        }
-
-        let full_phi = dof_map.assemble_full_displacements(&phi_free, &zeros_c)?;
-        let displacements = dof_map.vector_to_node_map(&full_phi);
-
-        let omega_rad_s = lambda.sqrt();
-        let frequency_hz = omega_rad_s / (2.0 * PI);
-        let period_s = 1.0 / frequency_hz;
-
-        modes.push(ModeShape {
+        modes.push(build_mode_shape(
             mode_index,
-            frequency_hz,
-            period_s,
-            omega_rad_s,
-            displacements,
-            participation_factors,
-            effective_mass,
-            mass_participation_ratio,
-        });
+            lambda,
+            &mut phi_free,
+            gen_mass,
+            &m_r,
+            &total_free_mass,
+            &mut cumulative_mass_participation,
+            &dof_map,
+            &zeros_c,
+        )?);
     }
 
     Ok(ModalSolution {
@@ -319,9 +266,18 @@ pub fn solve_modal_cpu(
     model: &StructuralModel,
     config: &ModalConfig,
 ) -> Result<ModalSolution, FemrError> {
+    solve_modal_cpu_with_options(model, config, &SolveOptions::default())
+}
+
+/// Convenience wrapper running [`solve_modal_with_options`] on the default [`CpuRuntime`] client.
+pub fn solve_modal_cpu_with_options(
+    model: &StructuralModel,
+    config: &ModalConfig,
+    options: &SolveOptions,
+) -> Result<ModalSolution, FemrError> {
     let device = CpuDevice::new();
     let client = CpuRuntime::default_client(&device);
-    solve_modal::<CpuRuntime>(&client, model, config)
+    solve_modal_with_options::<CpuRuntime>(&client, model, config, options)
 }
 
 /// Solves the generalized symmetric eigenproblem `K_ff phi = omega^2 M_ff phi` unconditionally
@@ -336,27 +292,23 @@ where
     R: Runtime<DType = DType>,
     R::Client: IterativeSolvers<R>,
 {
-    check_float_dtype::<R>(config.dtype)?;
-    if config.num_modes == 0 {
-        return Err(FemrError::InvalidParameter(
-            "modal num_modes must be >= 1".to_string(),
-        ));
-    }
-    model.validate()?;
-    if model.elements.is_empty() {
-        return Err(FemrError::InvalidParameter(
-            "structural model contains no elements".to_string(),
-        ));
-    }
+    solve_modal_sparse_with_options::<R>(client, model, config, &SolveOptions::default())
+}
 
-    let dof_map = GlobalDofMap::from_model(model)?;
-    if dof_map.n_free() == 0 {
-        return Err(FemrError::InvalidParameter(
-            "structural model has zero free degrees of freedom".to_string(),
-        ));
-    }
-
-    solve_modal_sparse_inner::<R>(client, model, &dof_map, config)
+/// Solves the generalized symmetric eigenproblem `K_ff phi = omega^2 M_ff phi` unconditionally
+/// using sparse CSR assembly, shift-invert generalized Lanczos, and runtime [`SolveOptions`].
+pub fn solve_modal_sparse_with_options<R>(
+    client: &R::Client,
+    model: &StructuralModel,
+    config: &ModalConfig,
+    options: &SolveOptions,
+) -> Result<ModalSolution, FemrError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: IterativeSolvers<R>,
+{
+    let dof_map = validate_modal_inputs::<R>(model, config, options)?;
+    solve_modal_sparse_inner::<R>(client, model, &dof_map, config, options)
 }
 
 /// Convenience wrapper running [`solve_modal_sparse`] on the default [`CpuRuntime`] client.
@@ -364,9 +316,19 @@ pub fn solve_modal_sparse_cpu(
     model: &StructuralModel,
     config: &ModalConfig,
 ) -> Result<ModalSolution, FemrError> {
+    solve_modal_sparse_cpu_with_options(model, config, &SolveOptions::default())
+}
+
+/// Convenience wrapper running [`solve_modal_sparse_with_options`] on the default [`CpuRuntime`]
+/// client.
+pub fn solve_modal_sparse_cpu_with_options(
+    model: &StructuralModel,
+    config: &ModalConfig,
+    options: &SolveOptions,
+) -> Result<ModalSolution, FemrError> {
     let device = CpuDevice::new();
     let client = CpuRuntime::default_client(&device);
-    solve_modal_sparse::<CpuRuntime>(&client, model, config)
+    solve_modal_sparse_with_options::<CpuRuntime>(&client, model, config, options)
 }
 
 fn solve_modal_sparse_inner<R>(
@@ -374,16 +336,20 @@ fn solve_modal_sparse_inner<R>(
     model: &StructuralModel,
     dof_map: &GlobalDofMap,
     config: &ModalConfig,
+    options: &SolveOptions,
 ) -> Result<ModalSolution, FemrError>
 where
     R: Runtime<DType = DType>,
     R::Client: IterativeSolvers<R>,
 {
+    options.check_cancelled()?;
     let free = dof_map.free_dofs();
     let n_free = free.len();
 
     let k_global = assemble_stiffness_csr(model, dof_map)?;
+    options.check_cancelled()?;
     let m_global = assemble_mass_csr(model, dof_map, config.mass_formulation)?;
+    options.check_cancelled()?;
     let k_ff = k_global.extract_submatrix(free, dof_map.global_to_free_map(), n_free)?;
     let m_ff = m_global.extract_submatrix(free, dof_map.global_to_free_map(), n_free)?;
 
@@ -452,9 +418,11 @@ where
         ncv: Some(ncv),
     };
 
+    options.check_cancelled()?;
     let eig = client
         .sparse_eig_generalized_symmetric(&k_csr, &m_csr, k_req, 0.0, eig_opts)
         .map_err(map_numr_err)?;
+    options.check_cancelled()?;
 
     let eig_vals_scaled = tensor_to_f64(&eig.eigenvalues)?;
     check_all_finite(&eig_vals_scaled, "sparse modal eigenvalues")?;
@@ -462,11 +430,81 @@ where
     check_all_finite(&eig_vecs, "sparse modal eigenvectors")?;
     let k_actual = eig_vals_scaled.len();
 
+    let positive_pairs =
+        select_positive_modes(&eig_vals_scaled, |lambda_scaled| lambda_scaled / m_scale)?;
+    let keep = positive_pairs.len().min(config.num_modes);
+
+    let (m_r, total_free_mass) =
+        build_rigid_body_mass_products_sparse(model, dof_map, &m_ff, free)?;
+    let mut cumulative_mass_participation = [0.0_f64; 6];
+    let zeros_c = vec![0.0_f64; dof_map.n_constrained()];
+    let mut modes = Vec::with_capacity(keep);
+
+    for (mode_index, &(col_idx, lambda)) in positive_pairs.iter().take(keep).enumerate() {
+        options.check_cancelled()?;
+        let mut phi_free = Vec::with_capacity(n_free);
+        for (row, &scale) in inv_sqrt_k.iter().enumerate() {
+            phi_free.push(eig_vecs[row * k_actual + col_idx] * scale);
+        }
+
+        let gen_mass = m_ff.quadratic_form(&phi_free)?;
+        modes.push(build_mode_shape(
+            mode_index,
+            lambda,
+            &mut phi_free,
+            gen_mass,
+            &m_r,
+            &total_free_mass,
+            &mut cumulative_mass_participation,
+            dof_map,
+            &zeros_c,
+        )?);
+    }
+
+    Ok(ModalSolution {
+        modes,
+        total_free_mass,
+        cumulative_mass_participation,
+    })
+}
+
+fn validate_modal_inputs<R: Runtime<DType = DType>>(
+    model: &StructuralModel,
+    config: &ModalConfig,
+    options: &SolveOptions,
+) -> Result<GlobalDofMap, FemrError> {
+    options.check_cancelled()?;
+    check_float_dtype::<R>(config.dtype)?;
+    if config.num_modes == 0 {
+        return Err(FemrError::InvalidParameter(
+            "modal num_modes must be >= 1".to_string(),
+        ));
+    }
+    model.validate()?;
+    if model.elements.is_empty() {
+        return Err(FemrError::InvalidParameter(
+            "structural model contains no elements".to_string(),
+        ));
+    }
+
+    let dof_map = GlobalDofMap::from_model(model)?;
+    if dof_map.n_free() == 0 {
+        return Err(FemrError::InvalidParameter(
+            "structural model has zero free degrees of freedom".to_string(),
+        ));
+    }
+    Ok(dof_map)
+}
+
+fn select_positive_modes(
+    eig_vals_scaled: &[f64],
+    scale_lambda: impl Fn(f64) -> f64,
+) -> Result<Vec<(usize, f64)>, FemrError> {
     let mut positive_pairs: Vec<(usize, f64)> = eig_vals_scaled
         .iter()
         .enumerate()
-        .filter_map(|(col, &lambda_scaled)| {
-            let lambda = lambda_scaled / m_scale;
+        .filter_map(|(col, &val)| {
+            let lambda = scale_lambda(val);
             if lambda > 0.0 && lambda.is_finite() {
                 Some((col, lambda))
             } else {
@@ -482,71 +520,64 @@ where
     }
 
     positive_pairs.sort_by(|a, b| a.1.total_cmp(&b.1));
-    let keep = positive_pairs.len().min(config.num_modes);
+    Ok(positive_pairs)
+}
 
-    let (m_r, total_free_mass) =
-        build_rigid_body_mass_products_sparse(model, dof_map, &m_ff, free)?;
-    let mut cumulative_mass_participation = [0.0_f64; 6];
-    let zeros_c = vec![0.0_f64; dof_map.n_constrained()];
-    let mut modes = Vec::with_capacity(keep);
-
-    for (mode_index, &(col_idx, lambda)) in positive_pairs.iter().take(keep).enumerate() {
-        let mut phi_free = Vec::with_capacity(n_free);
-        for (row, &scale) in inv_sqrt_k.iter().enumerate() {
-            phi_free.push(eig_vecs[row * k_actual + col_idx] * scale);
-        }
-
-        let gen_mass = m_ff.quadratic_form(&phi_free)?;
-        if !(gen_mass.is_finite() && gen_mass > 0.0) {
-            return Err(FemrError::InvalidParameter(format!(
-                "mode {mode_index} has non-positive generalized mass ({gen_mass})"
-            )));
-        }
-        let inv_sqrt_m = gen_mass.sqrt().recip();
-        for val in &mut phi_free {
-            *val *= inv_sqrt_m;
-        }
-
-        let mut participation_factors = [0.0_f64; 6];
-        let mut effective_mass = [0.0_f64; 6];
-        let mut mass_participation_ratio = [0.0_f64; 6];
-        for d in 0..6 {
-            let gamma = dot_slice(&phi_free, &m_r[d]);
-            let m_eff = gamma * gamma;
-            let ratio = if total_free_mass[d] > 0.0 {
-                m_eff / total_free_mass[d]
-            } else {
-                0.0
-            };
-            participation_factors[d] = gamma;
-            effective_mass[d] = m_eff;
-            mass_participation_ratio[d] = ratio;
-            cumulative_mass_participation[d] += ratio;
-        }
-
-        let full_phi = dof_map.assemble_full_displacements(&phi_free, &zeros_c)?;
-        let displacements = dof_map.vector_to_node_map(&full_phi);
-
-        let omega_rad_s = lambda.sqrt();
-        let frequency_hz = omega_rad_s / (2.0 * PI);
-        let period_s = 1.0 / frequency_hz;
-
-        modes.push(ModeShape {
-            mode_index,
-            frequency_hz,
-            period_s,
-            omega_rad_s,
-            displacements,
-            participation_factors,
-            effective_mass,
-            mass_participation_ratio,
-        });
+#[allow(clippy::too_many_arguments)]
+fn build_mode_shape(
+    mode_index: usize,
+    lambda: f64,
+    phi_free: &mut [f64],
+    gen_mass: f64,
+    m_r: &[Vec<f64>; 6],
+    total_free_mass: &[f64; 6],
+    cumulative_mass_participation: &mut [f64; 6],
+    dof_map: &GlobalDofMap,
+    zeros_c: &[f64],
+) -> Result<ModeShape, FemrError> {
+    if !(gen_mass.is_finite() && gen_mass > 0.0) {
+        return Err(FemrError::InvalidParameter(format!(
+            "mode {mode_index} has non-positive generalized mass ({gen_mass})"
+        )));
+    }
+    let inv_sqrt_m = gen_mass.sqrt().recip();
+    for val in phi_free.iter_mut() {
+        *val *= inv_sqrt_m;
     }
 
-    Ok(ModalSolution {
-        modes,
-        total_free_mass,
-        cumulative_mass_participation,
+    let mut participation_factors = [0.0_f64; 6];
+    let mut effective_mass = [0.0_f64; 6];
+    let mut mass_participation_ratio = [0.0_f64; 6];
+    for d in 0..6 {
+        let gamma = dot_slice(phi_free, &m_r[d]);
+        let m_eff = gamma * gamma;
+        let ratio = if total_free_mass[d] > 0.0 {
+            m_eff / total_free_mass[d]
+        } else {
+            0.0
+        };
+        participation_factors[d] = gamma;
+        effective_mass[d] = m_eff;
+        mass_participation_ratio[d] = ratio;
+        cumulative_mass_participation[d] += ratio;
+    }
+
+    let full_phi = dof_map.assemble_full_displacements(phi_free, zeros_c)?;
+    let displacements = dof_map.vector_to_node_map(&full_phi);
+
+    let omega_rad_s = lambda.sqrt();
+    let frequency_hz = omega_rad_s / (2.0 * PI);
+    let period_s = 1.0 / frequency_hz;
+
+    Ok(ModeShape {
+        mode_index,
+        frequency_hz,
+        period_s,
+        omega_rad_s,
+        displacements,
+        participation_factors,
+        effective_mass,
+        mass_participation_ratio,
     })
 }
 
@@ -563,12 +594,11 @@ fn partition_mass_dofs(m_ff: &[f64], n_free: usize) -> Result<(Vec<usize>, Vec<u
         if diag > 0.0 {
             m_idx.push(i);
         } else if diag == 0.0 {
-            for j in 0..n_free {
-                if m_ff[i * n_free + j].abs() > 0.0 {
-                    return Err(FemrError::InvalidParameter(format!(
-                        "mass matrix has zero diagonal with non-zero off-diagonal coupling at DOF {i}"
-                    )));
-                }
+            let row_slice = &m_ff[i * n_free..(i + 1) * n_free];
+            if row_slice.iter().any(|&v| v.abs() > 0.0) {
+                return Err(FemrError::InvalidParameter(format!(
+                    "mass matrix has zero diagonal with non-zero off-diagonal coupling at DOF {i}"
+                )));
             }
             s_idx.push(i);
         } else {
@@ -729,14 +759,7 @@ fn build_rigid_body_mass_products(
     let n_free = free.len();
     let r_vecs = build_rigid_body_vectors(model, dof_map, free)?;
 
-    let mut m_r = [
-        vec![0.0_f64; n_free],
-        vec![0.0_f64; n_free],
-        vec![0.0_f64; n_free],
-        vec![0.0_f64; n_free],
-        vec![0.0_f64; n_free],
-        vec![0.0_f64; n_free],
-    ];
+    let mut m_r: [Vec<f64>; 6] = std::array::from_fn(|_| vec![0.0_f64; n_free]);
     let mut total_free_mass = [0.0_f64; 6];
 
     for d in 0..6 {
@@ -761,14 +784,7 @@ fn build_rigid_body_mass_products_sparse(
     free: &[usize],
 ) -> Result<([Vec<f64>; 6], [f64; 6]), FemrError> {
     let r_vecs = build_rigid_body_vectors(model, dof_map, free)?;
-    let mut m_r: [Vec<f64>; 6] = [
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-    ];
+    let mut m_r: [Vec<f64>; 6] = std::array::from_fn(|_| Vec::new());
     let mut total_free_mass = [0.0_f64; 6];
 
     for d in 0..6 {

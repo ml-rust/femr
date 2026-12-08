@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 
 use femr_core::FemrError;
 
+use crate::options::SolveOptions;
 use crate::sparse::SparseCsrMatrix;
 
 /// Bunch-Kaufman optimal pivot threshold `(1 + sqrt(17)) / 8`.
@@ -151,6 +152,18 @@ pub fn factorize_symmetric_ldlt(
     matrix: &SparseCsrMatrix,
     config: &LdltConfig,
 ) -> Result<LdltFactorization, FemrError> {
+    factorize_symmetric_ldlt_with_options(matrix, config, &SolveOptions::default())
+}
+
+/// Factors a sparse symmetric matrix `matrix` into `P A P^T = L D L^T` using deterministic
+/// Bunch-Kaufman `1x1`/`2x2` partial pivoting, diagonal threshold regularization, and
+/// cooperative cancellation via [`SolveOptions`].
+pub fn factorize_symmetric_ldlt_with_options(
+    matrix: &SparseCsrMatrix,
+    config: &LdltConfig,
+    options: &SolveOptions,
+) -> Result<LdltFactorization, FemrError> {
+    options.check_cancelled()?;
     if matrix.nrows != matrix.ncols {
         return Err(FemrError::InvalidParameter(format!(
             "LDLT requires a square matrix, got {}x{}",
@@ -181,46 +194,40 @@ pub fn factorize_symmetric_ldlt(
         });
     }
 
-    let (mut active, max_abs) = build_symmetric_active(matrix)?;
+    let (active, max_abs) = build_symmetric_active(matrix)?;
     let scale = max_abs.max(1.0);
     let reg_tol = config.pivot_regularization * scale;
     let drop_tol = config.drop_tolerance * scale;
 
     let mut perm: Vec<usize> = (0..n).collect();
     let mut inv_perm: Vec<usize> = (0..n).collect();
-    let mut l_cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
-    let mut blocks: Vec<PivotBlock> = Vec::with_capacity(n);
-    let mut regularized_pivots = 0_usize;
+    let mut state = LdltState {
+        active,
+        l_cols: vec![Vec::new(); n],
+        blocks: Vec::with_capacity(n),
+        regularized_pivots: 0,
+    };
 
     let mut step = 0_usize;
     while step < n {
+        options.check_cancelled()?;
         let p = perm[step];
-        let a_pp = active[p].get(&p).copied().unwrap_or(0.0);
+        let a_pp = state.active[p].get(&p).copied().unwrap_or(0.0);
 
         // Find largest off-diagonal entry in column p.
-        let mut r_orig = p;
-        let mut lambda = 0.0_f64;
-        for (&idx, &val) in &active[p] {
-            if idx != p {
-                let abs_v = val.abs();
-                if abs_v > lambda {
-                    lambda = abs_v;
-                    r_orig = idx;
-                }
-            }
-        }
+        let (r_orig, lambda) = max_off_diag(&state.active[p], p);
 
         // Degenerate / zero column: apply diagonal threshold regularization.
         if a_pp.abs() <= reg_tol && lambda <= reg_tol {
             let d_reg = if a_pp < 0.0 { -reg_tol } else { reg_tol };
-            regularized_pivots += 1;
-            let col_p = std::mem::take(&mut active[p]);
+            state.regularized_pivots += 1;
+            let col_p = std::mem::take(&mut state.active[p]);
             for &idx in col_p.keys() {
                 if idx != p {
-                    active[idx].remove(&p);
+                    state.active[idx].remove(&p);
                 }
             }
-            blocks.push(PivotBlock::One {
+            state.blocks.push(PivotBlock::One {
                 step,
                 inv_d: 1.0 / d_reg,
             });
@@ -230,73 +237,28 @@ pub fn factorize_symmetric_ldlt(
 
         let use_1x1_p = a_pp.abs() >= BUNCH_KAUFMAN_ALPHA * lambda;
         if use_1x1_p {
-            eliminate_1x1(
-                p,
-                step,
-                reg_tol,
-                drop_tol,
-                &mut active,
-                &mut l_cols,
-                &mut blocks,
-                &mut regularized_pivots,
-            );
+            eliminate_1x1(p, step, reg_tol, drop_tol, &mut state);
             step += 1;
             continue;
         }
 
         // Inspect column r_orig for Bunch-Kaufman 1x1 vs 2x2 decision.
-        let a_rr = active[r_orig].get(&r_orig).copied().unwrap_or(0.0);
-        let mut sigma = 0.0_f64;
-        for (&idx, &val) in &active[r_orig] {
-            if idx != r_orig {
-                let abs_v = val.abs();
-                if abs_v > sigma {
-                    sigma = abs_v;
-                }
-            }
-        }
+        let a_rr = state.active[r_orig].get(&r_orig).copied().unwrap_or(0.0);
+        let (_, sigma) = max_off_diag(&state.active[r_orig], r_orig);
 
         if a_pp.abs() * sigma >= BUNCH_KAUFMAN_ALPHA * lambda * lambda {
-            eliminate_1x1(
-                p,
-                step,
-                reg_tol,
-                drop_tol,
-                &mut active,
-                &mut l_cols,
-                &mut blocks,
-                &mut regularized_pivots,
-            );
+            eliminate_1x1(p, step, reg_tol, drop_tol, &mut state);
             step += 1;
         } else if a_rr.abs() >= BUNCH_KAUFMAN_ALPHA * sigma {
             let r_pos = inv_perm[r_orig];
             swap_perm(&mut perm, &mut inv_perm, step, r_pos);
-            eliminate_1x1(
-                r_orig,
-                step,
-                reg_tol,
-                drop_tol,
-                &mut active,
-                &mut l_cols,
-                &mut blocks,
-                &mut regularized_pivots,
-            );
+            eliminate_1x1(r_orig, step, reg_tol, drop_tol, &mut state);
             step += 1;
         } else {
             // 2x2 symmetric pivot on (p, r_orig).
             let r_pos = inv_perm[r_orig];
             swap_perm(&mut perm, &mut inv_perm, step + 1, r_pos);
-            eliminate_2x2(
-                p,
-                r_orig,
-                step,
-                reg_tol,
-                drop_tol,
-                &mut active,
-                &mut l_cols,
-                &mut blocks,
-                &mut regularized_pivots,
-            );
+            eliminate_2x2(p, r_orig, step, reg_tol, drop_tol, &mut state);
             step += 2;
         }
     }
@@ -304,9 +266,9 @@ pub fn factorize_symmetric_ldlt(
     Ok(LdltFactorization {
         n,
         perm,
-        l_cols,
-        blocks,
-        regularized_pivots,
+        l_cols: state.l_cols,
+        blocks: state.blocks,
+        regularized_pivots: state.regularized_pivots,
     })
 }
 
@@ -325,17 +287,30 @@ pub fn solve_symmetric_ldlt_with_config(
     rhs: &[f64],
     config: &LdltConfig,
 ) -> Result<Vec<f64>, FemrError> {
-    let factor = factorize_symmetric_ldlt(matrix, config)?;
+    solve_symmetric_ldlt_with_options(matrix, rhs, config, &SolveOptions::default())
+}
+
+/// Solves a sparse symmetric linear system `matrix * x = rhs` using custom [`LdltConfig`]
+/// and runtime [`SolveOptions`] (including cooperative cancellation).
+pub fn solve_symmetric_ldlt_with_options(
+    matrix: &SparseCsrMatrix,
+    rhs: &[f64],
+    config: &LdltConfig,
+    options: &SolveOptions,
+) -> Result<Vec<f64>, FemrError> {
+    options.check_cancelled()?;
+    let factor = factorize_symmetric_ldlt_with_options(matrix, config, options)?;
+    options.check_cancelled()?;
     let mut x = factor.solve(rhs)?;
 
     if factor.regularized_pivots() == 0 && config.refinement_steps > 0 && !x.is_empty() {
         let rhs_norm = l2_norm(rhs);
         let mut best_res = f64::INFINITY;
         for _ in 0..config.refinement_steps {
-            let ax = matrix.spmv(&x)?;
-            let mut residual = vec![0.0_f64; rhs.len()];
-            for i in 0..rhs.len() {
-                residual[i] = rhs[i] - ax[i];
+            options.check_cancelled()?;
+            let mut residual = matrix.spmv(&x)?;
+            for (r, &b) in residual.iter_mut().zip(rhs.iter()) {
+                *r = b - *r;
             }
             let res_norm = l2_norm(&residual);
             if res_norm <= 1e-14 * rhs_norm.max(1.0) || res_norm >= best_res {
@@ -343,8 +318,8 @@ pub fn solve_symmetric_ldlt_with_config(
             }
             best_res = res_norm;
             let dx = factor.solve(&residual)?;
-            for i in 0..x.len() {
-                x[i] += dx[i];
+            for (xi, &dxi) in x.iter_mut().zip(dx.iter()) {
+                *xi += dxi;
             }
         }
     }
@@ -409,6 +384,29 @@ fn build_symmetric_active(
     Ok((sym_active, max_abs))
 }
 
+struct LdltState {
+    active: Vec<BTreeMap<usize, f64>>,
+    l_cols: Vec<Vec<(usize, f64)>>,
+    blocks: Vec<PivotBlock>,
+    regularized_pivots: usize,
+}
+
+#[inline]
+fn max_off_diag(col: &BTreeMap<usize, f64>, diag_idx: usize) -> (usize, f64) {
+    let mut r_orig = diag_idx;
+    let mut max_val = 0.0_f64;
+    for (&idx, &val) in col {
+        if idx != diag_idx {
+            let abs_v = val.abs();
+            if abs_v > max_val {
+                max_val = abs_v;
+                r_orig = idx;
+            }
+        }
+    }
+    (r_orig, max_val)
+}
+
 #[inline]
 fn swap_perm(perm: &mut [usize], inv_perm: &mut [usize], a: usize, b: usize) {
     if a == b {
@@ -419,21 +417,11 @@ fn swap_perm(perm: &mut [usize], inv_perm: &mut [usize], a: usize, b: usize) {
     inv_perm[perm[b]] = b;
 }
 
-#[allow(clippy::too_many_arguments)]
-fn eliminate_1x1(
-    p: usize,
-    step: usize,
-    reg_tol: f64,
-    drop_tol: f64,
-    active: &mut [BTreeMap<usize, f64>],
-    l_cols: &mut [Vec<(usize, f64)>],
-    blocks: &mut Vec<PivotBlock>,
-    regularized_pivots: &mut usize,
-) {
-    let col_p = std::mem::take(&mut active[p]);
+fn eliminate_1x1(p: usize, step: usize, reg_tol: f64, drop_tol: f64, state: &mut LdltState) {
+    let col_p = std::mem::take(&mut state.active[p]);
     let raw_d = col_p.get(&p).copied().unwrap_or(0.0);
     let d_pp = if raw_d.abs() <= reg_tol {
-        *regularized_pivots += 1;
+        state.regularized_pivots += 1;
         if raw_d < 0.0 { -reg_tol } else { reg_tol }
     } else {
         raw_d
@@ -445,10 +433,10 @@ fn eliminate_1x1(
         if idx == p {
             continue;
         }
-        active[idx].remove(&p);
+        state.active[idx].remove(&p);
         let l_ip = a_ip * inv_d;
         if l_ip != 0.0 {
-            l_cols[step].push((idx, l_ip));
+            state.l_cols[step].push((idx, l_ip));
             updates.push((idx, l_ip, a_ip));
         }
     }
@@ -459,27 +447,23 @@ fn eliminate_1x1(
             if delta == 0.0 {
                 continue;
             }
-            update_symmetric_entry(active, i, j, -delta, drop_tol);
+            update_symmetric_entry(&mut state.active, i, j, -delta, drop_tol);
         }
     }
 
-    blocks.push(PivotBlock::One { step, inv_d });
+    state.blocks.push(PivotBlock::One { step, inv_d });
 }
 
-#[allow(clippy::too_many_arguments)]
 fn eliminate_2x2(
     p: usize,
     q: usize,
     step: usize,
     reg_tol: f64,
     drop_tol: f64,
-    active: &mut [BTreeMap<usize, f64>],
-    l_cols: &mut [Vec<(usize, f64)>],
-    blocks: &mut Vec<PivotBlock>,
-    regularized_pivots: &mut usize,
+    state: &mut LdltState,
 ) {
-    let col_p = std::mem::take(&mut active[p]);
-    let col_q = std::mem::take(&mut active[q]);
+    let col_p = std::mem::take(&mut state.active[p]);
+    let col_q = std::mem::take(&mut state.active[q]);
 
     let a_pp = col_p.get(&p).copied().unwrap_or(0.0);
     let a_pq = col_p.get(&q).copied().unwrap_or(0.0);
@@ -488,7 +472,7 @@ fn eliminate_2x2(
     let raw_det = a_pp * a_qq - a_pq * a_pq;
     let min_det = reg_tol * reg_tol;
     let (inv_00, inv_01, inv_11) = if raw_det.abs() <= min_det {
-        *regularized_pivots += 1;
+        state.regularized_pivots += 1;
         let reg_p = if a_pp < 0.0 {
             a_pp - reg_tol
         } else {
@@ -524,15 +508,15 @@ fn eliminate_2x2(
 
     let mut updates: Vec<(usize, f64, f64, f64, f64)> = Vec::with_capacity(merged.len());
     for (idx, (a_ip, a_iq)) in merged {
-        active[idx].remove(&p);
-        active[idx].remove(&q);
+        state.active[idx].remove(&p);
+        state.active[idx].remove(&q);
         let l_ip = a_ip * inv_00 + a_iq * inv_01;
         let l_iq = a_ip * inv_01 + a_iq * inv_11;
         if l_ip != 0.0 {
-            l_cols[step].push((idx, l_ip));
+            state.l_cols[step].push((idx, l_ip));
         }
         if l_iq != 0.0 {
-            l_cols[step + 1].push((idx, l_iq));
+            state.l_cols[step + 1].push((idx, l_iq));
         }
         if l_ip != 0.0 || l_iq != 0.0 {
             updates.push((idx, l_ip, l_iq, a_ip, a_iq));
@@ -545,11 +529,11 @@ fn eliminate_2x2(
             if delta == 0.0 {
                 continue;
             }
-            update_symmetric_entry(active, i, j, -delta, drop_tol);
+            update_symmetric_entry(&mut state.active, i, j, -delta, drop_tol);
         }
     }
 
-    blocks.push(PivotBlock::Two {
+    state.blocks.push(PivotBlock::Two {
         step,
         inv_00,
         inv_01,
