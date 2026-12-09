@@ -1,7 +1,7 @@
-//! Tetrahedral (`Tet4`/`Tet10`) continuum solid analysis: CSR assembly, linear static,
-//! natural-frequency modal, linearized buckling, steady-state thermal with convection, linear
-//! thermoelastic static, nonlinear static Newton-Raphson, J2 elastoplastic static, and contact
-//! solvers on `numr`.
+//! Tetrahedral (`Tet4`/`Tet10`) continuum solid analysis: CSR assembly, isotropic, orthotropic,
+//! and anisotropic linear static, natural-frequency modal, linearized buckling, steady-state
+//! thermal with convection, linear thermoelastic static, nonlinear static Newton-Raphson, J2
+//! elastoplastic static, and contact solvers on `numr`.
 
 mod csr;
 pub(crate) mod vec3;
@@ -9,9 +9,11 @@ pub(crate) mod vec3;
 pub mod assembly;
 pub mod contact;
 pub mod eigen;
+pub mod elasticity;
 pub mod linear;
 pub mod loads;
 pub mod nonlinear;
+pub mod orthotropic;
 pub mod plastic;
 pub mod problem;
 pub mod static_solve;
@@ -31,6 +33,7 @@ pub use contact::{
     solve_tet_bolt_preload, solve_tet_pair_contact, solve_tet_plane_contact,
 };
 pub use eigen::{TetBucklingSolution, TetModalSolution, solve_tet_buckling, solve_tet_modal};
+pub use elasticity::{TetElasticity, TetOrientations};
 pub use linear::SparsePreconditioner;
 pub use loads::{
     build_bearing_nodal_loads, build_centrifugal_nodal_loads, build_torque_nodal_loads,
@@ -39,6 +42,7 @@ pub use nonlinear::{
     LineSearch, LoadStepSummary, NewtonConfig, NewtonSolution, NonlinearProblem,
     solve_nonlinear_static,
 };
+pub use orthotropic::{OrthotropicChecks, TetOrthotropicSolution, solve_tet_orthotropic_static};
 pub use plastic::{
     TetElastoplasticProblem, TetElastoplasticSolution, TetPlasticStepSummary,
     solve_tet_elastoplastic,

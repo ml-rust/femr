@@ -2,7 +2,7 @@
 
 use std::sync::atomic::AtomicBool;
 
-use femr_core::FemrError;
+use femr_core::{FemrError, SolidSupport, TetMesh};
 use numr::algorithm::iterative::IterativeSolvers;
 use numr::algorithm::linalg::LinearAlgebraAlgorithms;
 use numr::dtype::DType;
@@ -15,6 +15,7 @@ use crate::solid::assembly::{assemble_loads, assemble_stiffness};
 use crate::solid::csr::{
     global_to_free_map, matvec_into, principal_submatrix, subtract_constrained_rhs,
 };
+use crate::solid::elasticity::TetElasticity;
 use crate::solid::linear::{SparsePreconditioner, solve_spd_preconditioned};
 use crate::solid::problem::{
     TetStructuralProblem, check_rigid_body_restraint, collect_support_maps, partition_dofs,
@@ -154,42 +155,61 @@ where
     Ok((full_u, res_sq.sqrt()))
 }
 
-/// Solves 3D linear static elasticity `K u = f` on a `Tet4` or `Tet10` mesh with Jacobi
-/// equilibration and `numr` preconditioned conjugate gradient.
-///
-/// Rejects degenerate meshes and supports that leave a rigid-body mode free; polls
-/// `options.cancel` during assembly and the iterative solve.
-pub fn solve_tet_static<R>(
-    client: &R::Client,
-    problem: &TetStructuralProblem<'_>,
+/// Rejects a cancelled solve, an invalid configuration or dtype, a degenerate mesh, and supports
+/// that leave a rigid-body mode free.
+pub(crate) fn check_static_inputs<R>(
+    mesh: &TetMesh,
+    supports: &[SolidSupport],
     config: &TetStaticConfig,
-    options: &SolveOptions,
-) -> Result<TetStaticSolution, FemrError>
+    cancel: Option<&AtomicBool>,
+) -> Result<(), FemrError>
+where
+    R: Runtime<DType = DType>,
+{
+    check_cancelled(cancel)?;
+    config.validate()?;
+    check_float_dtype::<R>(config.dtype)?;
+    validate_mesh(mesh)?;
+    check_rigid_body_restraint(mesh, supports)
+}
+
+/// Displacement solution and reaction balance of an assembled linear static system.
+pub(crate) struct StaticSystemSolution {
+    /// Global displacement vector `[ux0, uy0, uz0, ux1, ...]` in meters.
+    pub(crate) full_u: Vec<f64>,
+    /// Free-DOF equilibrium residual in N.
+    pub(crate) equilibrium_residual: f64,
+    /// Reactions and force balance about the origin.
+    pub(crate) report: ReactionEquilibriumReport,
+    /// Nodal displacements `[ux, uy, uz]` in meters.
+    pub(crate) displacements_m: Vec<[f64; 3]>,
+    /// Maximum nodal displacement magnitude in meters.
+    pub(crate) max_displacement_m: f64,
+}
+
+/// Applies `supports` to the assembled `K u = f`, solves the free DOFs with `numr`
+/// preconditioned conjugate gradient, and evaluates reactions and nodal displacements.
+pub(crate) fn solve_static_system<R>(
+    client: &R::Client,
+    mesh: &TetMesh,
+    supports: &[SolidSupport],
+    k_global: &SparseCsrMatrix,
+    f_global: &[f64],
+    config: &TetStaticConfig,
+    cancel: Option<&AtomicBool>,
+) -> Result<StaticSystemSolution, FemrError>
 where
     R: Runtime<DType = DType>,
     R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
 {
-    let cancel = options.cancel.as_deref();
-    check_cancelled(cancel)?;
-    config.validate()?;
-    check_float_dtype::<R>(config.dtype)?;
-    let mesh = problem.mesh;
-    validate_mesh(mesh)?;
-    check_rigid_body_restraint(mesh, problem.supports)?;
-    let mats = problem.materials.resolve(mesh.elements.len())?;
-
     let n_nodes = mesh.nodes.len();
     let n_dof = n_nodes * 3;
-    let k_global = assemble_stiffness(mesh, &mats, cancel)?;
-    check_cancelled(cancel)?;
-    let f_global = assemble_loads(mesh, problem.nodal_loads, problem.tractions)?;
-
-    let (fixed, prescribed) = collect_support_maps(n_nodes, problem.supports)?;
+    let (fixed, prescribed) = collect_support_maps(n_nodes, supports)?;
     let (free, cons, u_c) = partition_dofs(&fixed, &prescribed);
 
     let (full_u, equilibrium_residual) = solve_partitioned(
-        &k_global,
-        &f_global,
+        k_global,
+        f_global,
         &free,
         &cons,
         &u_c,
@@ -211,35 +231,81 @@ where
     check_cancelled(cancel)?;
 
     let report =
-        reaction_equilibrium_report(&k_global, &mesh.nodes, &fixed, &f_global, &full_u, [0.0; 3])?;
-
+        reaction_equilibrium_report(k_global, &mesh.nodes, &fixed, f_global, &full_u, [0.0; 3])?;
     let (displacements_m, max_displacement_m) = nodal_displacements(&full_u);
+    Ok(StaticSystemSolution {
+        full_u,
+        equilibrium_residual,
+        report,
+        displacements_m,
+        max_displacement_m,
+    })
+}
 
-    let stress = recover_stresses(mesh, &mats, &full_u)?;
-    let max_von_mises_pa = stress
-        .element_von_mises_pa
-        .iter()
-        .copied()
-        .fold(0.0_f64, f64::max);
+/// Largest element von Mises stress in Pa (`0` for an empty list).
+pub(crate) fn max_von_mises(element_von_mises_pa: &[f64]) -> f64 {
+    element_von_mises_pa.iter().copied().fold(0.0_f64, f64::max)
+}
+
+/// Solves 3D linear static elasticity `K u = f` on a `Tet4` or `Tet10` mesh with Jacobi
+/// equilibration and `numr` preconditioned conjugate gradient.
+///
+/// The material is any [`TetElasticity`] model: isotropic
+/// [`SolidMaterial`](femr_core::SolidMaterial), `femr_material::OrthotropicMaterial` with
+/// material axes along the global axes, or `femr_material::AnisotropicMaterial` for rotated
+/// orthotropic and general anisotropic stiffness. Stresses are reported in global axes. Rejects
+/// degenerate meshes and supports that leave a rigid-body mode free; polls `options.cancel`
+/// during assembly and the iterative solve.
+pub fn solve_tet_static<R>(
+    client: &R::Client,
+    problem: &TetStructuralProblem<'_, impl TetElasticity>,
+    config: &TetStaticConfig,
+    options: &SolveOptions,
+) -> Result<TetStaticSolution, FemrError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
+{
+    let cancel = options.cancel.as_deref();
+    let mesh = problem.mesh;
+    check_static_inputs::<R>(mesh, problem.supports, config, cancel)?;
+    let mats = problem.materials.resolve_stiffness(mesh.elements.len())?;
+
+    let k_global = assemble_stiffness(mesh, &mats, cancel)?;
+    check_cancelled(cancel)?;
+    let f_global = assemble_loads(mesh, problem.nodal_loads, problem.tractions)?;
+
+    let sys = solve_static_system::<R>(
+        client,
+        mesh,
+        problem.supports,
+        &k_global,
+        &f_global,
+        config,
+        cancel,
+    )?;
+
+    let stress = recover_stresses(mesh, &mats, &sys.full_u)?;
+    let max_von_mises_pa = max_von_mises(&stress.element_von_mises_pa);
 
     Ok(TetStaticSolution {
-        displacements_m,
+        displacements_m: sys.displacements_m,
         element_von_mises_pa: stress.element_von_mises_pa,
         nodal_stress_pa: stress.nodal_stress_pa,
-        max_displacement_m,
+        max_displacement_m: sys.max_displacement_m,
         max_von_mises_pa,
-        equilibrium_residual,
-        reaction_forces_n: report.reaction_forces_n,
-        total_reaction_n: report.net_reaction_force_n,
-        total_applied_load_n: report.net_applied_force_n,
-        reaction_balance_residual: report.force_imbalance_n,
+        equilibrium_residual: sys.equilibrium_residual,
+        reaction_forces_n: sys.report.reaction_forces_n,
+        total_reaction_n: sys.report.net_reaction_force_n,
+        total_applied_load_n: sys.report.net_applied_force_n,
+        reaction_balance_residual: sys.report.force_imbalance_n,
     })
 }
 
 /// Evaluates global force and moment equilibrium about `moment_origin_m` and the free-DOF
 /// residual of `solution` against `problem`.
 pub fn tet_reaction_equilibrium(
-    problem: &TetStructuralProblem<'_>,
+    problem: &TetStructuralProblem<'_, impl TetElasticity>,
     solution: &TetStaticSolution,
     moment_origin_m: [f64; 3],
 ) -> Result<ReactionEquilibriumReport, FemrError> {
@@ -259,7 +325,7 @@ pub fn tet_reaction_equilibrium(
             ));
         }
     }
-    let mats = problem.materials.resolve(mesh.elements.len())?;
+    let mats = problem.materials.resolve_stiffness(mesh.elements.len())?;
     let k_global = assemble_stiffness(mesh, &mats, None)?;
     let f_global = assemble_loads(mesh, problem.nodal_loads, problem.tractions)?;
     let (fixed, _) = collect_support_maps(n_nodes, problem.supports)?;

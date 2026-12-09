@@ -7,14 +7,18 @@ use femr_core::{
 };
 use femr_elements::{tet_min_scaled_jacobian, tet_signed_volume6, tet10_min_gauss_det_j};
 
+use crate::solid::elasticity::ElementStiffness;
 use crate::solid::vec3::{norm3, scale3, sub3};
 
 /// Material assignment for the elements of a tetrahedral mesh.
 ///
-/// `M` is the material model: [`SolidMaterial`] (default) for the linear solvers, or a
+/// `M` is the material model: [`SolidMaterial`] (default) for the linear solvers, any
+/// [`TetElasticity`](crate::solid::TetElasticity) material for
+/// [`solve_tet_static`](crate::solid::solve_tet_static), `femr_material::OrthotropicMaterial`
+/// for [`solve_tet_orthotropic_static`](crate::solid::solve_tet_orthotropic_static), or a
 /// constitutive model such as `femr_material::J2Plasticity` for
 /// [`solve_tet_elastoplastic`](crate::solid::solve_tet_elastoplastic).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub enum TetMaterials<'a, M = SolidMaterial> {
     /// One material for every element.
     Uniform(&'a M),
@@ -26,6 +30,15 @@ pub enum TetMaterials<'a, M = SolidMaterial> {
         element_material: &'a [usize],
     },
 }
+
+// Manual impls: the variants hold only references, so copying never requires `M: Copy`.
+impl<M> Clone for TetMaterials<'_, M> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<M> Copy for TetMaterials<'_, M> {}
 
 impl<'a, M> TetMaterials<'a, M> {
     /// Validates the assignment against `n_elements` and returns the material table with the
@@ -109,9 +122,19 @@ impl ResolvedMaterials<'_> {
     }
 }
 
+impl ElementStiffness for ResolvedMaterials<'_> {
+    #[inline]
+    fn element_d(&self, element: usize) -> &[[f64; 6]; 6] {
+        self.d(element)
+    }
+}
+
 /// Tetrahedral structural problem: mesh, materials, supports, and loads.
 ///
-/// `M` is the material model: [`SolidMaterial`] (default) for the linear solvers, or
+/// `M` is the material model: [`SolidMaterial`] (default) for the linear solvers, an
+/// orthotropic or anisotropic elastic material for
+/// [`solve_tet_static`](crate::solid::solve_tet_static) and
+/// [`solve_tet_orthotropic_static`](crate::solid::solve_tet_orthotropic_static), or
 /// `femr_material::J2Plasticity` for
 /// [`solve_tet_elastoplastic`](crate::solid::solve_tet_elastoplastic).
 #[derive(Debug, Clone, Copy, PartialEq)]

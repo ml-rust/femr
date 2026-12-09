@@ -16,6 +16,7 @@ use femr_elements::{
 
 use crate::options::check_cancelled;
 use crate::solid::csr::TripletCsrBuilder;
+use crate::solid::elasticity::ElementStiffness;
 use crate::solid::problem::{ResolvedMaterials, TetMaterials, validate_mesh};
 use crate::sparse::SparseCsrMatrix;
 
@@ -81,9 +82,9 @@ pub(crate) fn poll_cancel(ei: usize, cancel: Option<&AtomicBool>) -> Result<(), 
     Ok(())
 }
 
-pub(crate) fn assemble_stiffness(
+pub(crate) fn assemble_stiffness<S: ElementStiffness>(
     mesh: &TetMesh,
-    mats: &ResolvedMaterials<'_>,
+    mats: &S,
     cancel: Option<&AtomicBool>,
 ) -> Result<SparseCsrMatrix, FemrError> {
     let n_dof = mesh.nodes.len() * 3;
@@ -92,14 +93,14 @@ pub(crate) fn assemble_stiffness(
         TetElements::Tet4(elements) => {
             for (ei, e) in elements.iter().enumerate() {
                 poll_cancel(ei, cancel)?;
-                let ke = tet4_stiffness(&coords4(&mesh.nodes, e), mats.d(ei))?;
+                let ke = tet4_stiffness(&coords4(&mesh.nodes, e), mats.element_d(ei))?;
                 scatter_full(e, &ke, &mut builder);
             }
         }
         TetElements::Tet10(elements) => {
             for (ei, e) in elements.iter().enumerate() {
                 poll_cancel(ei, cancel)?;
-                let ke = tet10_stiffness(&coords10(&mesh.nodes, e), mats.d(ei))?;
+                let ke = tet10_stiffness(&coords10(&mesh.nodes, e), mats.element_d(ei))?;
                 scatter_full(e, &ke, &mut builder);
             }
         }

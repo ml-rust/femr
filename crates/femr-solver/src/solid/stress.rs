@@ -7,7 +7,8 @@ use femr_elements::{
 };
 
 use crate::solid::assembly::{coords4, coords10, gather_u};
-use crate::solid::problem::{ResolvedMaterials, TetMaterials, validate_mesh};
+use crate::solid::elasticity::ElementStiffness;
+use crate::solid::problem::{TetMaterials, validate_mesh};
 
 /// Recovered stress field of a tetrahedral solution.
 #[derive(Debug, Clone, PartialEq)]
@@ -40,9 +41,9 @@ pub(crate) struct StressRecovery {
     pub(crate) element_thermal_strain: Vec<f64>,
 }
 
-pub(crate) fn recover_stresses(
+pub(crate) fn recover_stresses<S: ElementStiffness>(
     mesh: &TetMesh,
-    mats: &ResolvedMaterials<'_>,
+    mats: &S,
     full_u: &[f64],
 ) -> Result<TetStressField, FemrError> {
     Ok(recover_stress_detail(mesh, mats, full_u, None)?.field)
@@ -73,9 +74,9 @@ fn accumulate_nodal(
 
 /// Recovers element and averaged nodal stresses from `full_u`, subtracting the thermal
 /// eigenstrain stress when `thermal` is given.
-pub(crate) fn recover_stress_detail(
+pub(crate) fn recover_stress_detail<S: ElementStiffness>(
     mesh: &TetMesh,
-    mats: &ResolvedMaterials<'_>,
+    mats: &S,
     full_u: &[f64],
     thermal: Option<&ThermalEigenstrain<'_>>,
 ) -> Result<StressRecovery, FemrError> {
@@ -107,7 +108,7 @@ pub(crate) fn recover_stress_detail(
         TetElements::Tet4(elements) => {
             for (ei, e) in elements.iter().enumerate() {
                 let u_e = gather_u::<12>(e, full_u);
-                let mut s = tet4_stress(&coords4(&mesh.nodes, e), mats.d(ei), &u_e)?;
+                let mut s = tet4_stress(&coords4(&mesh.nodes, e), mats.element_d(ei), &u_e)?;
                 let mut eps_th = 0.0_f64;
                 if let Some(th) = thermal {
                     // Linear temperature: the centroid value is the mean of the corner values.
@@ -123,7 +124,8 @@ pub(crate) fn recover_stress_detail(
         TetElements::Tet10(elements) => {
             for (ei, e) in elements.iter().enumerate() {
                 let u_e = gather_u::<30>(e, full_u);
-                let mut gp = tet10_gauss_stresses(&coords10(&mesh.nodes, e), mats.d(ei), &u_e);
+                let mut gp =
+                    tet10_gauss_stresses(&coords10(&mesh.nodes, e), mats.element_d(ei), &u_e);
                 let mut eps_th = 0.0_f64;
                 if let Some(th) = thermal {
                     for (sig, (l, _)) in gp.iter_mut().zip(tet_gauss4()) {

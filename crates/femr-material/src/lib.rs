@@ -19,6 +19,7 @@ pub mod failure;
 pub mod fatigue;
 pub mod hyperelastic;
 pub mod model;
+pub mod orthotropic;
 pub mod plasticity;
 pub mod thermoelastic;
 pub mod voigt;
@@ -29,6 +30,7 @@ pub use failure::TsaiWuStrengths;
 pub use fatigue::{FatigueSpec, goodman_safety_factor};
 pub use hyperelastic::{HyperelasticModel, HyperelasticResponse};
 pub use model::{ConstitutiveModel, FiniteStrainModel, MaterialPointUpdate};
+pub use orthotropic::{AnisotropicMaterial, MaterialOrientation, OrthotropicMaterial};
 pub use plasticity::{J2Plasticity, J2State};
 pub use thermoelastic::ThermoelasticMaterial;
 pub use voigt::{

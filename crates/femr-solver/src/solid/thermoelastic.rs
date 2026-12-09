@@ -15,18 +15,13 @@ use numr::dtype::DType;
 use numr::ops::{ScalarOps, TensorOps};
 use numr::runtime::Runtime;
 
-use crate::equilibrium::reaction_equilibrium_report;
 use crate::options::{SolveOptions, check_cancelled};
 use crate::solid::assembly::{assemble_loads, assemble_stiffness, coords4, coords10, poll_cancel};
-use crate::solid::linear::solve_spd_preconditioned;
-use crate::solid::problem::{
-    TetMaterials, TetStructuralProblem, check_rigid_body_restraint, collect_support_maps,
-    partition_dofs, validate_mesh,
+use crate::solid::problem::{TetMaterials, TetStructuralProblem};
+use crate::solid::static_solve::{
+    TetStaticConfig, check_static_inputs, max_von_mises, solve_static_system,
 };
-use crate::solid::static_solve::{TetStaticConfig, solve_partitioned};
 use crate::solid::stress::{ThermalEigenstrain, recover_stress_detail};
-use crate::solid::vec3::nodal_displacements;
-use crate::tensor_bridge::check_float_dtype;
 
 /// Linear thermoelastic static solution of a tetrahedral problem in SI units.
 ///
@@ -87,12 +82,8 @@ where
     R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
 {
     let cancel = options.cancel.as_deref();
-    check_cancelled(cancel)?;
-    config.validate()?;
-    check_float_dtype::<R>(config.dtype)?;
     let mesh = problem.mesh;
-    validate_mesh(mesh)?;
-    check_rigid_body_restraint(mesh, problem.supports)?;
+    check_static_inputs::<R>(mesh, problem.supports, config, cancel)?;
     let nodal_delta_t_k = temperature_changes(mesh, temperatures_k, reference_temperature_k)?;
 
     let n_elems = mesh.elements.len();
@@ -123,52 +114,26 @@ where
         element_coefficients: &element_coefficients,
     };
 
-    let n_nodes = mesh.nodes.len();
-    let n_dof = n_nodes * 3;
     let k_global = assemble_stiffness(mesh, &mats, cancel)?;
     let mut f_global = assemble_loads(mesh, problem.nodal_loads, problem.tractions)?;
     add_thermal_loads(mesh, &thermal, &mut f_global, cancel)?;
     check_cancelled(cancel)?;
 
-    let (fixed, prescribed) = collect_support_maps(n_nodes, problem.supports)?;
-    let (free, cons, u_c) = partition_dofs(&fixed, &prescribed);
-    let (full_u, equilibrium_residual) = solve_partitioned(
+    let sys = solve_static_system::<R>(
+        client,
+        mesh,
+        problem.supports,
         &k_global,
         &f_global,
-        &free,
-        &cons,
-        &u_c,
-        n_dof,
+        config,
         cancel,
-        |k_ff, rhs| {
-            solve_spd_preconditioned::<R>(
-                client,
-                k_ff,
-                rhs,
-                config.preconditioner.to_numr(),
-                config.tolerance,
-                config.max_iterations,
-                config.dtype,
-                cancel,
-            )
-        },
     )?;
-    check_cancelled(cancel)?;
-
-    let report =
-        reaction_equilibrium_report(&k_global, &mesh.nodes, &fixed, &f_global, &full_u, [0.0; 3])?;
-    let (displacements_m, max_displacement_m) = nodal_displacements(&full_u);
-    let stress = recover_stress_detail(mesh, &mats, &full_u, Some(&thermal))?;
-    let max_von_mises_pa = stress
-        .field
-        .element_von_mises_pa
-        .iter()
-        .copied()
-        .fold(0.0_f64, f64::max);
+    let stress = recover_stress_detail(mesh, &mats, &sys.full_u, Some(&thermal))?;
+    let max_von_mises_pa = max_von_mises(&stress.field.element_von_mises_pa);
 
     Ok(TetThermoelasticSolution {
-        displacements_m,
-        max_displacement_m,
+        displacements_m: sys.displacements_m,
+        max_displacement_m: sys.max_displacement_m,
         element_thermal_strain: stress
             .element_thermal_strain
             .iter()
@@ -178,11 +143,11 @@ where
         element_von_mises_pa: stress.field.element_von_mises_pa,
         nodal_stress_pa: stress.field.nodal_stress_pa,
         max_von_mises_pa,
-        equilibrium_residual,
-        reaction_forces_n: report.reaction_forces_n,
-        total_reaction_n: report.net_reaction_force_n,
-        total_applied_load_n: report.net_applied_force_n,
-        reaction_balance_residual: report.force_imbalance_n,
+        equilibrium_residual: sys.equilibrium_residual,
+        reaction_forces_n: sys.report.reaction_forces_n,
+        total_reaction_n: sys.report.net_reaction_force_n,
+        total_applied_load_n: sys.report.net_applied_force_n,
+        reaction_balance_residual: sys.report.force_imbalance_n,
     })
 }
 
