@@ -157,7 +157,7 @@ where
     }
 
     let device = client.device();
-    let (eig_vals, phi_data, n_cols) = if nf <= SPARSE_DOF_THRESHOLD {
+    let (eig_vals, phi_data, n_cols, eig_scale) = if nf <= SPARSE_DOF_THRESHOLD {
         let k_ff = to_dense(&k_ff_csr);
         let m_ff = to_dense(&m_ff_csr);
         let k_t = tensor_from_f64::<R>(&k_ff, &[nf, nf], dtype, device)?;
@@ -184,14 +184,33 @@ where
                 &eig.eigenvectors.contiguous().map_err(map_numr_err)?,
             )
             .map_err(map_numr_err)?;
-        (tensor_to_f64(&eig.eigenvalues)?, tensor_to_f64(&phi_t)?, nf)
+        (
+            tensor_to_f64(&eig.eigenvalues)?,
+            tensor_to_f64(&phi_t)?,
+            nf,
+            k_scale / m_scale,
+        )
     } else {
+        // Symmetric (Jacobi) equilibration of K to unit diagonal, applied congruently to M,
+        // keeps the shift-invert inner solves well conditioned on stiff/soft mixed meshes.
         let k_req = num_modes.min(nf);
-        let k_hat_csr = scaled(&k_ff_csr, k_scale.recip()).to_numr_csr::<R>(dtype, device)?;
-        let m_hat_csr = scaled(&m_ff_csr, m_scale.recip()).to_numr_csr::<R>(dtype, device)?;
+        let (k_eq_csr, inv_sqrt_d) = equilibrate_symmetric(&k_ff_csr)?;
+        let m_eq_csr = m_ff_csr.symmetric_scale(&inv_sqrt_d)?;
+        let m_eq_scale = m_eq_csr
+            .diagonal()?
+            .into_iter()
+            .map(f64::abs)
+            .fold(0.0_f64, f64::max);
+        if !m_eq_scale.is_finite() || m_eq_scale <= 0.0 {
+            return Err(FemrError::InvalidParameter(
+                "zero diagonal scale in equilibrated modal mass matrix".to_string(),
+            ));
+        }
+        let k_hat_csr = k_eq_csr.to_numr_csr::<R>(dtype, device)?;
+        let m_hat_csr = scaled(&m_eq_csr, m_eq_scale.recip()).to_numr_csr::<R>(dtype, device)?;
         let opts = SparseEigOptions {
             max_iter: 200,
-            tol: if dtype == DType::F64 { 1e-10 } else { 1e-5 },
+            tol: if dtype == DType::F64 { 1e-6 } else { 1e-5 },
             which: WhichEigenvalues::SmallestReal,
             ncv: Some((2 * k_req + 8).min(nf)),
         };
@@ -199,19 +218,26 @@ where
             .sparse_eig_generalized_symmetric(&k_hat_csr, &m_hat_csr, k_req, 0.0, opts)
             .map_err(map_numr_err)?;
         let vals = tensor_to_f64(&eig.eigenvalues)?;
-        let vecs = tensor_to_f64(&eig.eigenvectors)?;
+        let mut vecs = tensor_to_f64(&eig.eigenvectors)?;
         let cols = vals.len();
-        (vals, vecs, cols)
+        if cols > 0 {
+            // Undo the congruence: phi = D * phi_hat.
+            for (row, &di) in vecs.chunks_exact_mut(cols).zip(inv_sqrt_d.iter()) {
+                for v in row {
+                    *v *= di;
+                }
+            }
+        }
+        (vals, vecs, cols, m_eq_scale.recip())
     };
     check_all_finite(&eig_vals, "modal eigenvalues")?;
     check_all_finite(&phi_data, "modal eigenvectors")?;
 
-    let ratio = k_scale / m_scale;
     let mut pairs: Vec<(usize, f64)> = eig_vals
         .iter()
         .enumerate()
         .filter_map(|(col, &v)| {
-            let lambda = v * ratio;
+            let lambda = v * eig_scale;
             (lambda.is_finite() && lambda > 0.0).then_some((col, lambda))
         })
         .collect();
