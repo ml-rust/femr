@@ -18,6 +18,7 @@ serde_json = "1"
 thiserror = "2.0"
 femr-core = { path = "crates/femr-core", version = "=0.5.0" }
 femr-elements = { path = "crates/femr-elements", version = "=0.5.0" }
+femr-material = { path = "crates/femr-material", version = "=0.5.0" }
 femr-solver = { path = "crates/femr-solver", version = "=0.5.0" }
 femr-design = { path = "crates/femr-design", version = "=0.5.0" }
 
@@ -50,6 +51,7 @@ exclude = [".agents/", ".claude/", "resource/", ".github/", "crates/"]
 [dependencies]
 femr-core = { workspace = true }
 femr-elements = { workspace = true }
+femr-material = { workspace = true }
 femr-solver = { workspace = true, default-features = false }
 femr-design = { workspace = true }
 

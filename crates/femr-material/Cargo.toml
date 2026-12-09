@@ -1,0 +1,16 @@
+[package]
+name = "femr-material"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Element-independent material-point constitutive models: J2 elastoplasticity, Neo-Hookean/Mooney-Rivlin/Ogden hyperelasticity, orthotropic elasticity, Tsai-Wu failure, and Goodman fatigue"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+femr-core = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

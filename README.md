@@ -57,6 +57,7 @@ Not supported yet:
 | --- | --- |
 | [`femr-core`](crates/femr-core) | Canonical SI structural model: nodes, 6-DOF boundary conditions, materials, sections, loads, and combinations |
 | [`femr-elements`](crates/femr-elements) | 3D Euler-Bernoulli/Timoshenko beams (`K_e`, `K_g`), MITC4 shells, and 8-node hexahedral solids |
+| [`femr-material`](crates/femr-material) | Material-point constitutive models: J2 elastoplasticity, Neo-Hookean/Mooney-Rivlin/Ogden hyperelasticity, orthotropic elasticity, Tsai-Wu failure, and Goodman fatigue |
 | [`femr-solver`](crates/femr-solver) | Global stiffness and mass assembly, linear static, P-Delta, and modal eigenvalue solvers on `numr` |
 | [`femr-design`](crates/femr-design) | Config-driven design packs (Eurocode, ACI, AISC, ISO), RC/steel checks, and 3D rebar/BBS generation |
 

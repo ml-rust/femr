@@ -7,6 +7,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `materials`: plasticity, rubber-like (Neo-Hookean, Mooney-Rivlin, Ogden), and orthotropic materials now work at the material-point level from any element, with composite failure (Tsai-Wu) and fatigue (Goodman) checks. Use the new `femr-material` crate.
+- `materials`: isotropic and orthotropic materials now give their full 3D stiffness directly.
+
 ## [0.5.0] - 2026-12-09
 
 ### Added
