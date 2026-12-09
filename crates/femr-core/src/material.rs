@@ -176,6 +176,71 @@ impl MaterialKind {
         }
     }
 
+    /// Computes the 3D linear elasticity matrix `D` (6x6, Pa) in principal material axes.
+    ///
+    /// Voigt order is `[xx, yy, zz, xy, yz, xz]` with engineering shear strains
+    /// (`gamma_ij = 2 * eps_ij`), so `sigma = D * eps`.
+    pub fn elasticity_matrix(&self) -> Result<[[f64; 6]; 6], FemrError> {
+        self.validate()?;
+        let mut d = [[0.0_f64; 6]; 6];
+        match *self {
+            Self::Isotropic {
+                elastic_modulus_pa: e,
+                poisson_ratio: nu,
+                ..
+            } => {
+                let c = e / ((1.0 + nu) * (1.0 - 2.0 * nu));
+                let g = e / (2.0 * (1.0 + nu));
+                for (r, row) in d.iter_mut().enumerate().take(3) {
+                    for (c_idx, val) in row.iter_mut().enumerate().take(3) {
+                        *val = if r == c_idx { c * (1.0 - nu) } else { c * nu };
+                    }
+                }
+                d[3][3] = g;
+                d[4][4] = g;
+                d[5][5] = g;
+            }
+            Self::Orthotropic {
+                ex_pa,
+                ey_pa,
+                ez_pa,
+                nu_xy,
+                nu_yz,
+                nu_xz,
+                g_xy_pa,
+                g_yz_pa,
+                g_xz_pa,
+                ..
+            } => {
+                let nu_yx = nu_xy * (ey_pa / ex_pa);
+                let nu_zy = nu_yz * (ez_pa / ey_pa);
+                let nu_zx = nu_xz * (ez_pa / ex_pa);
+                let delta = 1.0
+                    - nu_xy * nu_yx
+                    - nu_yz * nu_zy
+                    - nu_xz * nu_zx
+                    - 2.0 * nu_xy * nu_yz * nu_zx;
+
+                let c01 = ex_pa * (nu_yx + nu_yz * nu_zx) / delta;
+                let c02 = ex_pa * (nu_zx + nu_yx * nu_zy) / delta;
+                let c12 = ey_pa * (nu_zy + nu_xy * nu_zx) / delta;
+                d[0][0] = ex_pa * (1.0 - nu_yz * nu_zy) / delta;
+                d[1][1] = ey_pa * (1.0 - nu_xz * nu_zx) / delta;
+                d[2][2] = ez_pa * (1.0 - nu_xy * nu_yx) / delta;
+                d[0][1] = c01;
+                d[1][0] = c01;
+                d[0][2] = c02;
+                d[2][0] = c02;
+                d[1][2] = c12;
+                d[2][1] = c12;
+                d[3][3] = g_xy_pa;
+                d[4][4] = g_yz_pa;
+                d[5][5] = g_xz_pa;
+            }
+        }
+        Ok(d)
+    }
+
     /// Returns the mass density in `kg/m^3`.
     #[must_use]
     pub fn density_kg_m3(&self) -> f64 {
@@ -361,6 +426,51 @@ mod tests {
                 Err(FemrError::InvalidParameter(_))
             ));
         }
+    }
+
+    #[test]
+    fn elasticity_matrix_inverts_engineering_compliance() -> Result<(), FemrError> {
+        let (ex, ey, ez) = (140.0e9, 10.0e9, 9.0e9);
+        let (nu_xy, nu_yz, nu_xz) = (0.3, 0.4, 0.28);
+        let (gxy, gyz, gxz) = (5.0e9, 3.5e9, 4.8e9);
+        let kind = MaterialKind::Orthotropic {
+            ex_pa: ex,
+            ey_pa: ey,
+            ez_pa: ez,
+            nu_xy,
+            nu_yz,
+            nu_xz,
+            g_xy_pa: gxy,
+            g_yz_pa: gyz,
+            g_xz_pa: gxz,
+            density_kg_m3: 1600.0,
+        };
+        let d = kind.elasticity_matrix()?;
+        let s = [
+            [1.0 / ex, -nu_xy / ex, -nu_xz / ex, 0.0, 0.0, 0.0],
+            [-nu_xy / ex, 1.0 / ey, -nu_yz / ey, 0.0, 0.0, 0.0],
+            [-nu_xz / ex, -nu_yz / ey, 1.0 / ez, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0 / gxy, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 1.0 / gyz, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 1.0 / gxz],
+        ];
+        for r in 0..6 {
+            for c in 0..6 {
+                let ds: f64 = (0..6).map(|k| d[r][k] * s[k][c]).sum();
+                let expected = if r == c { 1.0 } else { 0.0 };
+                assert!((ds - expected).abs() < 1e-12, "D*S[{r}][{c}] = {ds}");
+                assert!((d[r][c] - d[c][r]).abs() <= 1e-12 * d[r][r].abs().max(1.0));
+            }
+        }
+
+        let steel = Material::steel_s355(MaterialId(1));
+        let d_iso = steel.kind.elasticity_matrix()?;
+        let g = steel.shear_modulus_pa()?;
+        let lambda = steel.lame_lambda_pa()?;
+        assert!((d_iso[0][0] - (lambda + 2.0 * g)).abs() < 1e-3);
+        assert!((d_iso[0][1] - lambda).abs() < 1e-3);
+        assert!((d_iso[3][3] - g).abs() < 1e-3);
+        Ok(())
     }
 
     #[test]
