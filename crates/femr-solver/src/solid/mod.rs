@@ -1,0 +1,34 @@
+//! Tetrahedral (`Tet4`/`Tet10`) continuum solid analysis: CSR assembly, linear static,
+//! natural-frequency modal, linearized buckling, and steady-state thermal solvers on `numr`.
+
+mod csr;
+pub(crate) mod vec3;
+
+pub mod assembly;
+pub mod eigen;
+pub mod linear;
+pub mod loads;
+pub mod problem;
+pub mod static_solve;
+pub mod stress;
+pub mod thermal;
+
+pub use assembly::{
+    assemble_tet_conductance_csr, assemble_tet_geometric_stiffness_csr,
+    assemble_tet_heat_flux_vector, assemble_tet_load_vector, assemble_tet_mass_csr,
+    assemble_tet_stiffness_csr,
+};
+pub use eigen::{TetBucklingSolution, TetModalSolution, solve_tet_buckling, solve_tet_modal};
+pub use linear::SparsePreconditioner;
+pub use loads::{
+    build_bearing_nodal_loads, build_centrifugal_nodal_loads, build_torque_nodal_loads,
+};
+pub use problem::{
+    TetMaterials, TetMeshQuality, TetStructuralProblem, TetThermalProblem, check_tet_supports,
+    tet_mesh_quality,
+};
+pub use static_solve::{
+    TetStaticConfig, TetStaticSolution, solve_tet_static, tet_reaction_equilibrium,
+};
+pub use stress::{TetStressField, recover_tet_stresses};
+pub use thermal::{TetThermalSolution, solve_tet_thermal};
