@@ -1094,10 +1094,9 @@ pub(crate) fn recover_beam_end_forces(
         let mut q_local = beam_q_map.get(&element.id).copied().unwrap_or([0.0; 3]);
         let (frame, len) = beam_local_frame(p0, p1, ref_vector)?;
         if let Some(g_global) = load_case.gravity_m_s2 {
-            let w_per_m = mat.density_kg_m3() * beam_sec.area_m2;
-            for (axis, row) in frame.iter().enumerate() {
-                let g_loc = row[0] * g_global[0] + row[1] * g_global[1] + row[2] * g_global[2];
-                q_local[axis] += w_per_m * g_loc;
+            let w_local = beam_self_weight_local(&frame, mat, beam_sec, g_global);
+            for (q, w) in q_local.iter_mut().zip(w_local) {
+                *q += w;
             }
         }
         if q_local[0] != 0.0 || q_local[1] != 0.0 || q_local[2] != 0.0 {
@@ -1110,6 +1109,22 @@ pub(crate) fn recover_beam_end_forces(
     }
 
     Ok(end_forces_map)
+}
+
+/// Self-weight line load `rho * A * (frame * g)` (`N/m`) of a beam in its local axes.
+pub(crate) fn beam_self_weight_local(
+    frame: &[[f64; 3]; 3],
+    material: &Material,
+    section: &BeamSection,
+    g_global: [f64; 3],
+) -> [f64; 3] {
+    let w_per_m = material.density_kg_m3() * section.area_m2;
+    let mut w_local = [0.0_f64; 3];
+    for (w, row) in w_local.iter_mut().zip(frame.iter()) {
+        let g_loc = row[0] * g_global[0] + row[1] * g_global[1] + row[2] * g_global[2];
+        *w = w_per_m * g_loc;
+    }
+    w_local
 }
 
 pub(crate) fn mat_vec_mul(mat: &[f64], vec: &[f64], n: usize) -> Vec<f64> {
@@ -1125,7 +1140,7 @@ pub(crate) fn mat_vec_mul(mat: &[f64], vec: &[f64], n: usize) -> Vec<f64> {
     out
 }
 
-fn node_coords(model: &StructuralModel, id: NodeId) -> Result<[f64; 3], FemrError> {
+pub(crate) fn node_coords(model: &StructuralModel, id: NodeId) -> Result<[f64; 3], FemrError> {
     model
         .nodes
         .get(&id)
@@ -1133,14 +1148,17 @@ fn node_coords(model: &StructuralModel, id: NodeId) -> Result<[f64; 3], FemrErro
         .ok_or(FemrError::NodeNotFound(id))
 }
 
-fn get_material(model: &StructuralModel, id: MaterialId) -> Result<&Material, FemrError> {
+pub(crate) fn get_material(
+    model: &StructuralModel,
+    id: MaterialId,
+) -> Result<&Material, FemrError> {
     model
         .materials
         .get(&id)
         .ok_or(FemrError::MaterialNotFound(id))
 }
 
-fn get_beam_section(
+pub(crate) fn get_beam_section(
     model: &StructuralModel,
     id: SectionId,
     elem_id: ElementId,

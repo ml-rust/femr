@@ -10,6 +10,7 @@ mod tensor_bridge;
 pub mod assembly;
 pub mod equilibrium;
 pub mod ldlt;
+pub mod member_forces;
 pub mod modal;
 pub mod options;
 pub mod pdelta;
@@ -29,6 +30,10 @@ pub use equilibrium::{ReactionEquilibriumReport, reaction_equilibrium_report};
 pub use ldlt::{
     LdltConfig, LdltFactorization, factorize_symmetric_ldlt, factorize_symmetric_ldlt_with_options,
     solve_symmetric_ldlt, solve_symmetric_ldlt_with_config, solve_symmetric_ldlt_with_options,
+};
+pub use member_forces::{
+    BeamSpanMoments, BeamStationForces, beam_local_distributed_load, beam_station_forces,
+    max_abs_span_moment,
 };
 pub use modal::{
     ModalConfig, ModalSolution, ModeShape, solve_modal, solve_modal_analysis, solve_modal_cpu,
