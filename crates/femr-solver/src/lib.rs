@@ -10,6 +10,8 @@ pub mod ldlt;
 pub mod modal;
 pub mod options;
 pub mod pdelta;
+pub mod pushover;
+pub mod response_spectrum;
 pub mod sparse;
 pub mod static_solver;
 
@@ -39,6 +41,14 @@ pub use options::{SolveOptions, check_cancelled};
 pub use pdelta::{
     PDeltaConfig, PDeltaSolution, solve_pdelta, solve_pdelta_cpu, solve_pdelta_cpu_with_options,
     solve_pdelta_with_options, solve_pdelta_with_prescribed,
+};
+pub use pushover::{
+    MIN_POST_YIELD_HARDENING_ALPHA, PerformancePoint, PlasticHingeSpec, PushoverConfig,
+    PushoverSolution, PushoverStep, solve_pushover,
+};
+pub use response_spectrum::{
+    DesignSpectrum, ModalCombinationRule, ResponseSpectrumConfig, ResponseSpectrumSolution,
+    cqc_correlation, solve_response_spectrum,
 };
 pub use sparse::{SPARSE_DOF_THRESHOLD, SparseCsrMatrix};
 pub use static_solver::{
