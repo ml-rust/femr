@@ -14,8 +14,8 @@ use femr_core::{
     TetElements, TetMesh, sorted_edge_key,
 };
 use femr_solver::{
-    CpuRuntime, DType, SolveOptions, SparsePreconditioner, TetMaterials, TetStaticConfig,
-    TetStructuralProblem, TetThermalProblem, assemble_tet_stiffness_csr,
+    CpuRuntime, DType, SolveOptions, SparsePreconditioner, StaticLinearSolver, TetMaterials,
+    TetStaticConfig, TetStructuralProblem, TetThermalProblem, assemble_tet_stiffness_csr,
     build_centrifugal_nodal_loads, build_torque_nodal_loads, check_tet_supports,
     solve_tet_buckling, solve_tet_modal, solve_tet_static, solve_tet_thermal, tet_mesh_quality,
     tet_reaction_equilibrium,
@@ -358,6 +358,108 @@ fn preconditioners_agree_and_cancellation_is_honoured() -> TestResult {
         Err(FemrError::Cancelled)
     ));
     Ok(())
+}
+
+#[test]
+fn auto_linear_solver_matches_preconditioned_and_ignores_cg_settings() -> TestResult {
+    let client = cpu();
+    let mat = SolidMaterial::steel();
+    let length = 2.0;
+    // 5 x 3 x 3 nodes (135 DOF) stays below the dense-direct threshold.
+    let mesh = box_mesh([length, 0.2, 0.2], [4, 2, 2], false)?;
+    let supports = vec![SolidSupport::clamped(nodes_where(&mesh, |p| {
+        p[0].abs() < EPS
+    }))];
+    let tip: Vec<usize> = nodes_where(&mesh, |p| (p[0] - length).abs() < EPS)
+        .into_iter()
+        .collect();
+    let loads: Vec<SolidNodalLoad> = tip
+        .iter()
+        .map(|&node| SolidNodalLoad {
+            node,
+            force_n: [0.0, 0.0, -100.0 / tip.len() as f64],
+        })
+        .collect();
+    let problem = TetStructuralProblem::new(&mesh, &mat, &supports).with_loads(&loads, &[]);
+    let run = |config: &TetStaticConfig| {
+        solve_tet_static::<CpuRuntime>(&client, &problem, config, &SolveOptions::new())
+    };
+
+    // Default behaviour is the preconditioned solver.
+    assert_eq!(
+        TetStaticConfig::default().linear_solver,
+        StaticLinearSolver::Preconditioned
+    );
+    let default_sol = run(&TetStaticConfig::default())?;
+    let explicit = run(&TetStaticConfig {
+        linear_solver: StaticLinearSolver::Preconditioned,
+        ..TetStaticConfig::default()
+    })?;
+    assert_eq!(default_sol.displacements_m, explicit.displacements_m);
+
+    // Auto agrees with a tightly converged PCG solve.
+    let tight = run(&TetStaticConfig {
+        tolerance: 1e-13,
+        max_iterations: 20_000,
+        ..TetStaticConfig::default()
+    })?;
+    let auto = run(&TetStaticConfig {
+        linear_solver: StaticLinearSolver::Auto,
+        ..TetStaticConfig::default()
+    })?;
+    let diff = auto
+        .displacement_vector()
+        .iter()
+        .zip(tight.displacement_vector().iter())
+        .map(|(a, b)| (a - b) * (a - b))
+        .sum::<f64>()
+        .sqrt();
+    let scale = norm_vec(&tight.displacement_vector());
+    assert!(
+        diff / scale < 1e-8,
+        "auto vs PCG relative diff {}",
+        diff / scale
+    );
+    assert!(auto.equilibrium_residual < 1e-6);
+    assert!(auto.reaction_balance_residual < 1e-6);
+
+    // Below the threshold Auto takes the direct path: it ignores tolerance and iteration cap,
+    // so a one-iteration, loose-tolerance config gives bit-identical output.
+    let crippled = run(&TetStaticConfig {
+        linear_solver: StaticLinearSolver::Auto,
+        tolerance: 0.5,
+        max_iterations: 1,
+        preconditioner: SparsePreconditioner::Amg,
+        ..TetStaticConfig::default()
+    })?;
+    assert_eq!(auto.displacements_m, crippled.displacements_m);
+    // The same crippled settings under the preconditioned solver do not converge.
+    let pcg_crippled = run(&TetStaticConfig {
+        tolerance: 0.5,
+        max_iterations: 1,
+        ..TetStaticConfig::default()
+    });
+    assert!(pcg_crippled.is_err() || pcg_crippled?.displacements_m != auto.displacements_m);
+
+    // Cancellation is honoured by Auto.
+    let cancelled = SolveOptions::with_cancel(Arc::new(AtomicBool::new(true)));
+    assert!(matches!(
+        solve_tet_static::<CpuRuntime>(
+            &client,
+            &problem,
+            &TetStaticConfig {
+                linear_solver: StaticLinearSolver::Auto,
+                ..TetStaticConfig::default()
+            },
+            &cancelled
+        ),
+        Err(FemrError::Cancelled)
+    ));
+    Ok(())
+}
+
+fn norm_vec(v: &[f64]) -> f64 {
+    v.iter().map(|x| x * x).sum::<f64>().sqrt()
 }
 
 #[test]

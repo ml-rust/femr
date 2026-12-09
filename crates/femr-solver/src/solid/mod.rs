@@ -54,7 +54,8 @@ pub use problem::{
     tet_mesh_quality,
 };
 pub use static_solve::{
-    TetStaticConfig, TetStaticSolution, solve_tet_static, tet_reaction_equilibrium,
+    StaticLinearSolver, TetStaticConfig, TetStaticSolution, solve_tet_static,
+    tet_reaction_equilibrium,
 };
 pub use stress::{TetStressField, recover_tet_stresses};
 pub use thermal::{TetThermalSolution, solve_tet_thermal};

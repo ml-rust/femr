@@ -16,7 +16,7 @@ use crate::solid::csr::{
     global_to_free_map, matvec_into, principal_submatrix, subtract_constrained_rhs,
 };
 use crate::solid::elasticity::TetElasticity;
-use crate::solid::linear::{SparsePreconditioner, solve_spd_preconditioned};
+use crate::solid::linear::{SparsePreconditioner, solve_spd_auto, solve_spd_preconditioned};
 use crate::solid::problem::{
     TetStructuralProblem, check_rigid_body_restraint, collect_support_maps, partition_dofs,
     validate_mesh,
@@ -25,6 +25,21 @@ use crate::solid::stress::recover_stresses;
 use crate::solid::vec3::nodal_displacements;
 use crate::sparse::SparseCsrMatrix;
 use crate::tensor_bridge::check_float_dtype;
+
+/// Linear solver used for the reduced free-DOF system of a tetrahedral static solve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StaticLinearSolver {
+    /// Preconditioned conjugate gradient with the `preconditioner`, `tolerance`, and
+    /// `max_iterations` of [`TetStaticConfig`].
+    #[default]
+    Preconditioned,
+    /// Automatic strategy: a dense direct solve for small systems, otherwise `IC(0)`/Jacobi
+    /// preconditioned conjugate gradient with a dense fallback for moderate sizes.
+    ///
+    /// Ignores the `preconditioner`, `tolerance`, and `max_iterations` of [`TetStaticConfig`];
+    /// the `dtype` still applies.
+    Auto,
+}
 
 /// Configuration of [`solve_tet_static`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -37,6 +52,9 @@ pub struct TetStaticConfig {
     pub tolerance: f64,
     /// Maximum conjugate-gradient iterations (`>= 1`).
     pub max_iterations: usize,
+    /// Linear solver of the reduced system. [`StaticLinearSolver::Auto`] ignores
+    /// `preconditioner`, `tolerance`, and `max_iterations`.
+    pub linear_solver: StaticLinearSolver,
 }
 
 impl Default for TetStaticConfig {
@@ -46,13 +64,18 @@ impl Default for TetStaticConfig {
             preconditioner: SparsePreconditioner::Jacobi,
             tolerance: 1e-10,
             max_iterations: 4_000,
+            linear_solver: StaticLinearSolver::Preconditioned,
         }
     }
 }
 
 impl TetStaticConfig {
-    /// Rejects a non-positive or non-finite tolerance and a zero iteration cap.
+    /// Rejects a non-positive or non-finite tolerance and a zero iteration cap; both are
+    /// ignored (and unchecked) under [`StaticLinearSolver::Auto`].
     pub(crate) fn validate(&self) -> Result<(), FemrError> {
+        if self.linear_solver == StaticLinearSolver::Auto {
+            return Ok(());
+        }
         if !self.tolerance.is_finite() || self.tolerance <= 0.0 {
             return Err(FemrError::InvalidParameter(format!(
                 "static solver tolerance must be finite and > 0, got {}",
@@ -187,8 +210,8 @@ pub(crate) struct StaticSystemSolution {
     pub(crate) max_displacement_m: f64,
 }
 
-/// Applies `supports` to the assembled `K u = f`, solves the free DOFs with `numr`
-/// preconditioned conjugate gradient, and evaluates reactions and nodal displacements.
+/// Applies `supports` to the assembled `K u = f`, solves the free DOFs with
+/// the solver chosen by `config.linear_solver`, and evaluates reactions and nodal displacements.
 pub(crate) fn solve_static_system<R>(
     client: &R::Client,
     mesh: &TetMesh,
@@ -215,8 +238,8 @@ where
         &u_c,
         n_dof,
         cancel,
-        |k_ff, rhs| {
-            solve_spd_preconditioned::<R>(
+        |k_ff, rhs| match config.linear_solver {
+            StaticLinearSolver::Preconditioned => solve_spd_preconditioned::<R>(
                 client,
                 k_ff,
                 rhs,
@@ -225,7 +248,10 @@ where
                 config.max_iterations,
                 config.dtype,
                 cancel,
-            )
+            ),
+            StaticLinearSolver::Auto => {
+                solve_spd_auto::<R>(client, k_ff, rhs, config.dtype, cancel)
+            }
         },
     )?;
     check_cancelled(cancel)?;
@@ -248,7 +274,8 @@ pub(crate) fn max_von_mises(element_von_mises_pa: &[f64]) -> f64 {
 }
 
 /// Solves 3D linear static elasticity `K u = f` on a `Tet4` or `Tet10` mesh with Jacobi
-/// equilibration and `numr` preconditioned conjugate gradient.
+/// equilibration and either `numr` preconditioned conjugate gradient or the automatic solver
+/// (see [`StaticLinearSolver`]).
 ///
 /// The material is any [`TetElasticity`] model: isotropic
 /// [`SolidMaterial`](femr_core::SolidMaterial), `femr_material::OrthotropicMaterial` with
