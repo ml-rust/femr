@@ -23,9 +23,10 @@ pub use assembly::{
     assemble_tet_stiffness_csr,
 };
 pub use contact::{
-    ContactIterationRecord, ContactPair, ContactPairResult, ContactState, PairContactConfig,
-    PairContactSolution, PlaneContactConfig, PlaneContactProblem, PlaneContactSolution,
-    RigidContactPlane, solve_tet_pair_contact, solve_tet_plane_contact,
+    BoltPreloadConfig, BoltPreloadSolution, BoltResult, BoltSpec, ContactIterationRecord,
+    ContactPair, ContactPairResult, ContactState, PairContactConfig, PairContactSolution,
+    PlaneContactConfig, PlaneContactProblem, PlaneContactSolution, RigidContactPlane,
+    solve_tet_bolt_preload, solve_tet_pair_contact, solve_tet_plane_contact,
 };
 pub use eigen::{TetBucklingSolution, TetModalSolution, solve_tet_buckling, solve_tet_modal};
 pub use linear::SparsePreconditioner;

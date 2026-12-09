@@ -17,7 +17,7 @@ use crate::solid::contact::types::{
     ContactIterationRecord, ContactPair, ContactPairResult, ContactState, PairContactConfig,
     PairContactSolution,
 };
-use crate::solid::csr::{TripletCsrBuilder, add_rank1};
+use crate::solid::csr::{TripletCsrBuilder, add_rank1, add_scaled};
 use crate::solid::linear::solve_spd_auto;
 use crate::solid::problem::{
     ResolvedMaterials, TetStructuralProblem, check_tet_supports, collect_support_maps,
@@ -51,11 +51,11 @@ const TANGENT_STIFFNESS_RATIO: f64 = 0.5;
 const STICK_SLACK_N: f64 = 1e-12;
 
 /// Lower bound of the force scale of the multiplier convergence test, in N.
-const FORCE_SCALE_FLOOR_N: f64 = 1.0;
+pub(super) const FORCE_SCALE_FLOOR_N: f64 = 1.0;
 
 /// Validated pair with its projection frame on the undeformed master face.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct PreparedPair {
+pub(super) struct PreparedPair {
     slave_node: usize,
     master_face: [usize; 3],
     weights: [f64; 3],
@@ -70,7 +70,7 @@ struct PreparedPair {
 }
 
 /// Unit tangents `(t1, t2)` completing the right-handed frame `(t1, t2, n)`.
-fn orthonormal_tangents(n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+pub(super) fn orthonormal_tangents(n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
     let ref_v = if n[0].abs() < 0.9 {
         [1.0, 0.0, 0.0]
     } else {
@@ -112,7 +112,10 @@ fn project_point_barycentric(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3])
 }
 
 /// Validates every pair against the mesh and projects each slave node onto its master face.
-fn prepare_pairs(mesh: &TetMesh, pairs: &[ContactPair]) -> Result<Vec<PreparedPair>, FemrError> {
+pub(super) fn prepare_pairs(
+    mesh: &TetMesh,
+    pairs: &[ContactPair],
+) -> Result<Vec<PreparedPair>, FemrError> {
     let n_nodes = mesh.nodes.len();
     let mut prepared = Vec::with_capacity(pairs.len());
     for (idx, p) in pairs.iter().enumerate() {
@@ -218,16 +221,16 @@ fn relative_displacement(pair: &PreparedPair, u: &[f64]) -> [f64; 3] {
 
 /// Convergence measures of one multiplier update.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct MultiplierUpdate {
-    changed: bool,
-    max_penetration_m: f64,
-    max_force_change_n: f64,
-    force_scale_n: f64,
+pub(super) struct MultiplierUpdate {
+    pub(super) changed: bool,
+    pub(super) max_penetration_m: f64,
+    pub(super) max_force_change_n: f64,
+    pub(super) force_scale_n: f64,
 }
 
 /// Constraint set iterated by [`al_outer_loop`]: adds its penalty stiffness and multiplier
 /// forces to the linear system, then updates its multipliers from the solved displacement.
-trait AlConstraints {
+pub(super) trait AlConstraints {
     /// Adds the constraint stiffness to `penalty` and the constraint forces to `f_eff`.
     fn assemble(&self, penalty: &mut TripletCsrBuilder, f_eff: &mut [f64]);
 
@@ -236,7 +239,7 @@ trait AlConstraints {
 }
 
 /// Node-to-surface pairs with normal and Coulomb tangential multipliers.
-struct FrictionalPairs {
+pub(super) struct FrictionalPairs {
     pairs: Vec<PreparedPair>,
     lambda_n: Vec<f64>,
     lambda_t: Vec<[f64; 2]>,
@@ -244,7 +247,7 @@ struct FrictionalPairs {
 }
 
 impl FrictionalPairs {
-    fn new(pairs: Vec<PreparedPair>) -> Self {
+    pub(super) fn new(pairs: Vec<PreparedPair>) -> Self {
         let state = pairs
             .iter()
             .map(|p| {
@@ -264,7 +267,7 @@ impl FrictionalPairs {
     }
 
     /// Per-pair results at displacement `u`.
-    fn results(&self, u: &[f64]) -> Vec<ContactPairResult> {
+    pub(super) fn results(&self, u: &[f64]) -> Vec<ContactPairResult> {
         self.pairs
             .iter()
             .zip(self.lambda_n.iter())
@@ -302,9 +305,7 @@ impl AlConstraints for FrictionalPairs {
             let c_n = pair_dof_coeffs(pair, pair.normal);
             add_rank1(penalty, &c_n, pair.k_n);
             let rhs_n = f_n - pair.k_n * pair.initial_gap_m;
-            for &(dof, coeff) in &c_n {
-                f_eff[dof] += coeff * rhs_n;
-            }
+            add_scaled(f_eff, &c_n, rhs_n);
             if pair.mu > 0.0 {
                 let c_t1 = pair_dof_coeffs(pair, pair.tangent1);
                 let c_t2 = pair_dof_coeffs(pair, pair.tangent2);
@@ -312,12 +313,8 @@ impl AlConstraints for FrictionalPairs {
                     add_rank1(penalty, &c_t1, pair.k_t);
                     add_rank1(penalty, &c_t2, pair.k_t);
                 }
-                for &(dof, coeff) in &c_t1 {
-                    f_eff[dof] -= coeff * lt[0];
-                }
-                for &(dof, coeff) in &c_t2 {
-                    f_eff[dof] -= coeff * lt[1];
-                }
+                add_scaled(f_eff, &c_t1, -lt[0]);
+                add_scaled(f_eff, &c_t2, -lt[1]);
             }
         }
     }
@@ -393,23 +390,23 @@ impl AlConstraints for FrictionalPairs {
 
 /// Fixed linear system around which the constraints iterate: base stiffness and load, and the
 /// DOF partition with prescribed values.
-struct AlSystem<'s> {
-    k_base: &'s SparseCsrMatrix,
-    f_base: &'s [f64],
-    free: &'s [usize],
-    constrained: &'s [usize],
-    prescribed: &'s [f64],
+pub(super) struct AlSystem<'s> {
+    pub(super) k_base: &'s SparseCsrMatrix,
+    pub(super) f_base: &'s [f64],
+    pub(super) free: &'s [usize],
+    pub(super) constrained: &'s [usize],
+    pub(super) prescribed: &'s [f64],
 }
 
 /// Final iterate of [`al_outer_loop`] with the system of its last solve.
-struct AlOutcome {
-    u: Vec<f64>,
+pub(super) struct AlOutcome {
+    pub(super) u: Vec<f64>,
     equilibrium_residual: f64,
     k_last: SparseCsrMatrix,
     f_last: Vec<f64>,
-    iterations: usize,
-    history: Vec<ContactIterationRecord>,
-    converged: bool,
+    pub(super) iterations: usize,
+    pub(super) history: Vec<ContactIterationRecord>,
+    pub(super) converged: bool,
 }
 
 /// Augmented-Lagrangian outer loop: per iteration, assembles `K_base + K_constraints` and
@@ -417,7 +414,7 @@ struct AlOutcome {
 /// otherwise `IC(0)`/Jacobi PCG), updates the multipliers, and stops when no state changed,
 /// the largest penetration is `<= gap_tolerance_m`, and the largest multiplier change is
 /// `<= force_tolerance * force_scale`.
-fn al_outer_loop<R, C>(
+pub(super) fn al_outer_loop<R, C>(
     client: &R::Client,
     system: &AlSystem<'_>,
     constraints: &mut C,
@@ -487,7 +484,7 @@ where
 }
 
 /// Builds the structural fields of a contact solution from the last solve of `outcome`.
-fn structural_solution(
+pub(super) fn structural_solution(
     mesh: &TetMesh,
     mats: &ResolvedMaterials<'_>,
     fixed: &[[bool; 3]],

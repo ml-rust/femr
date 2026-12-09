@@ -10,6 +10,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - `solid`: Tetrahedral meshes (4-node and 10-node) can be solved for static stress, natural frequencies, buckling loads, and steady-state temperatures, with mixed materials and cancellable solves. Describe the part as a tetrahedral mesh and call the tetrahedral solvers.
+- `bolts`: Bolted tetrahedral joints can be pretensioned and then loaded in service, reporting each bolt's achieved force against its target, the pretension closure, joint clamping force, separation, and contact states of both steps. Describe each bolt by its split-section node pairs and call `solve_tet_bolt_preload`, passing joint contact pairs where the flanges touch.
 - `contact`: Tetrahedral parts can now press against rigid planes or against each other with friction, reporting contact forces, pressures, gaps, slip and stick states, reactions, and iteration history. Describe the planes or slave-node to master-face pairs and call `solve_tet_plane_contact` or `solve_tet_pair_contact`.
 - `equilibrium`: Static results can be checked for force and moment balance about any point. Run the equilibrium check after a solve to confirm the supports carry the applied loads.
 - `loads`: Spinning, twisting, and bearing loads on tetrahedral meshes convert into equivalent nodal forces. Build them from the rotation axis or bore and apply them as nodal loads.

@@ -268,3 +268,71 @@ pub struct PairContactSolution {
     /// `true` when the states, gaps, and forces converged within `max_iterations`.
     pub converged: bool,
 }
+
+/// Pretensioned bolt across a split shank cross-section.
+///
+/// Each pair `(upper_node, lower_node)` links coincident nodes on the `+axis` and `-axis` sides
+/// of the pretension cut. The preload step applies equal and opposite axial forces totalling
+/// `pretension_force_n` that pull the two sides together; the service step locks the resulting
+/// axial closure while the external loads act.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoltSpec {
+    /// Target axial pretension force `F_p` in N (`>= 0`).
+    pub pretension_force_n: f64,
+    /// Bolt axis from the lower toward the upper side of the cut (any non-zero length).
+    pub axis: [f64; 3],
+    /// Split-section node pairs `(upper_node, lower_node)` across the cut (non-empty).
+    pub split_node_pairs: Vec<(usize, usize)>,
+    /// Penalty stiffness of the transverse tie, the planar-section coupling, and the
+    /// service-step axial lock, per split pair in N/m (`> 0`).
+    pub lock_stiffness_n_per_m: f64,
+}
+
+/// Configuration of [`solve_tet_bolt_preload`](crate::solid::contact::solve_tet_bolt_preload).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct BoltPreloadConfig {
+    /// Augmented-Lagrangian loop of each step (iteration cap, gap and force tolerances,
+    /// precision of the linear solves).
+    pub contact: PairContactConfig,
+}
+
+impl BoltPreloadConfig {
+    /// Validates the contact loop configuration.
+    pub fn validate(&self) -> Result<(), FemrError> {
+        self.contact.validate()
+    }
+}
+
+/// Per-bolt result of a two-step bolt preload solve.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoltResult {
+    /// Target pretension force `F_p` of the input spec in N.
+    pub target_force_n: f64,
+    /// Preload-step axial closure `delta_p = (u_lower - u_upper) . axis` of every split pair
+    /// in m, in input order.
+    pub pair_closures_m: Vec<f64>,
+    /// Mean of `pair_closures_m` in m.
+    pub pretension_closure_m: f64,
+    /// Axial bolt force after the service step,
+    /// `sum(F_p / n_pairs + k_lock ((u_upper - u_lower) . axis + delta_p))`, in N.
+    pub final_axial_force_n: f64,
+}
+
+/// Result of [`solve_tet_bolt_preload`](crate::solid::contact::solve_tet_bolt_preload).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoltPreloadSolution {
+    /// Preload step: pretension forces and prescribed supports only, no external load.
+    pub preload: PairContactSolution,
+    /// Service step: axial closures locked, external loads applied. Its `pairs` are the final
+    /// joint contact states.
+    pub service: PairContactSolution,
+    /// Per-bolt targets, closures, and final axial forces, in input order.
+    pub bolts: Vec<BoltResult>,
+    /// Sum of service-step normal contact forces over all pairs in N.
+    pub flange_clamping_force_n: f64,
+    /// `true` when at least one contact pair is given and every pair is `Separated` after the
+    /// service step.
+    pub flange_separated: bool,
+    /// `true` when both steps converged.
+    pub converged: bool,
+}

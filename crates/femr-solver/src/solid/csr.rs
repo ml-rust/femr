@@ -94,6 +94,13 @@ pub(crate) fn add_rank1(builder: &mut TripletCsrBuilder, coeffs: &[(usize, f64)]
     }
 }
 
+/// Adds `scale * c` to `f[dof]` for every `(dof, c)` pair. Every `dof` must be `< f.len()`.
+pub(crate) fn add_scaled(f: &mut [f64], coeffs: &[(usize, f64)], scale: f64) {
+    for &(dof, coeff) in coeffs {
+        f[dof] += coeff * scale;
+    }
+}
+
 /// Computes `y = A x` into a caller-provided buffer.
 pub(crate) fn matvec_into(a: &SparseCsrMatrix, x: &[f64], y: &mut [f64]) -> Result<(), FemrError> {
     if x.len() != a.ncols || y.len() != a.nrows {

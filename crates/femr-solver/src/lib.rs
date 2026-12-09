@@ -55,19 +55,20 @@ pub use response_spectrum::{
     cqc_correlation, solve_response_spectrum,
 };
 pub use solid::{
-    ContactIterationRecord, ContactPair, ContactPairResult, ContactState, LineSearch,
-    LoadStepSummary, NewtonConfig, NewtonSolution, NonlinearProblem, PairContactConfig,
-    PairContactSolution, PlaneContactConfig, PlaneContactProblem, PlaneContactSolution,
-    RigidContactPlane, SparsePreconditioner, TetBucklingSolution, TetElastoplasticProblem,
-    TetElastoplasticSolution, TetMaterials, TetMeshQuality, TetModalSolution,
-    TetPlasticStepSummary, TetStaticConfig, TetStaticSolution, TetStressField,
-    TetStructuralProblem, TetThermalProblem, TetThermalSolution, assemble_tet_conductance_csr,
-    assemble_tet_geometric_stiffness_csr, assemble_tet_heat_flux_vector, assemble_tet_load_vector,
-    assemble_tet_mass_csr, assemble_tet_stiffness_csr, build_bearing_nodal_loads,
-    build_centrifugal_nodal_loads, build_torque_nodal_loads, check_tet_supports,
-    recover_tet_stresses, solve_nonlinear_static, solve_tet_buckling, solve_tet_elastoplastic,
-    solve_tet_modal, solve_tet_pair_contact, solve_tet_plane_contact, solve_tet_static,
-    solve_tet_thermal, tet_mesh_quality, tet_reaction_equilibrium,
+    BoltPreloadConfig, BoltPreloadSolution, BoltResult, BoltSpec, ContactIterationRecord,
+    ContactPair, ContactPairResult, ContactState, LineSearch, LoadStepSummary, NewtonConfig,
+    NewtonSolution, NonlinearProblem, PairContactConfig, PairContactSolution, PlaneContactConfig,
+    PlaneContactProblem, PlaneContactSolution, RigidContactPlane, SparsePreconditioner,
+    TetBucklingSolution, TetElastoplasticProblem, TetElastoplasticSolution, TetMaterials,
+    TetMeshQuality, TetModalSolution, TetPlasticStepSummary, TetStaticConfig, TetStaticSolution,
+    TetStressField, TetStructuralProblem, TetThermalProblem, TetThermalSolution,
+    assemble_tet_conductance_csr, assemble_tet_geometric_stiffness_csr,
+    assemble_tet_heat_flux_vector, assemble_tet_load_vector, assemble_tet_mass_csr,
+    assemble_tet_stiffness_csr, build_bearing_nodal_loads, build_centrifugal_nodal_loads,
+    build_torque_nodal_loads, check_tet_supports, recover_tet_stresses, solve_nonlinear_static,
+    solve_tet_bolt_preload, solve_tet_buckling, solve_tet_elastoplastic, solve_tet_modal,
+    solve_tet_pair_contact, solve_tet_plane_contact, solve_tet_static, solve_tet_thermal,
+    tet_mesh_quality, tet_reaction_equilibrium,
 };
 pub use sparse::{SPARSE_DOF_THRESHOLD, SparseCsrMatrix};
 pub use static_solver::{
