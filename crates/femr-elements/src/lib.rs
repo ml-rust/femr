@@ -6,6 +6,8 @@
 #![forbid(unsafe_code)]
 
 mod math;
+#[cfg(test)]
+mod test_support;
 
 pub mod beam;
 pub mod geometric;

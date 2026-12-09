@@ -1,4 +1,4 @@
-//! 3-node Mindlin-Reissner `MITC3+` triangular shell element formulation in SI units.
+//! 3-node Mindlin-Reissner `MITC3` triangular shell element formulation in SI units.
 //!
 //! Each node carries six DOFs in canonical order `[ux, uy, uz, rx, ry, rz]` (`18` DOFs total).
 //! Combines a constant-strain triangle (CST) membrane, Hughes-Brezzi continuum-spin drilling
@@ -41,7 +41,7 @@ pub fn mitc3_local_frame(coords: [[f64; 3]; 3]) -> Result<([[f64; 3]; 3], f64), 
     Ok((geom.frame, geom.area_m2))
 }
 
-/// Computes the `18x18` global elastic stiffness matrix for a 3-node Mindlin-Reissner `MITC3+`
+/// Computes the `18x18` global elastic stiffness matrix for a 3-node Mindlin-Reissner `MITC3`
 /// triangular shell element with homogeneous [`ShellSection`] and [`Material`].
 pub fn mitc3_global_stiffness(
     coords: [[f64; 3]; 3],
@@ -54,7 +54,7 @@ pub fn mitc3_global_stiffness(
     mitc3_stiffness_from_abd(coords, &abd, k_drill)
 }
 
-/// Computes the `18x18` global elastic stiffness matrix for a 3-node `MITC3+` triangular shell
+/// Computes the `18x18` global elastic stiffness matrix for a 3-node `MITC3` triangular shell
 /// element with a multi-ply composite [`LaminateSection`] (`A`, `B`, `D`, and shear `H`).
 pub fn mitc3_laminate_global_stiffness(
     coords: [[f64; 3]; 3],
@@ -402,124 +402,9 @@ mod tests {
     };
     use crate::laminate::{LaminatePly, LaminateSection};
     use crate::math::{cross3, dot3};
-
-    fn max_abs_18(m: &[[f64; 18]; 18]) -> f64 {
-        let mut max_v = 0.0_f64;
-        for row in m {
-            for &v in row {
-                if v.abs() > max_v {
-                    max_v = v.abs();
-                }
-            }
-        }
-        max_v
-    }
-
-    fn quad_form_18(m: &[[f64; 18]; 18], u: &[f64; 18]) -> f64 {
-        let mut sum = 0.0_f64;
-        for (row, &ui) in m.iter().zip(u.iter()) {
-            let mut row_dot = 0.0_f64;
-            for (&m_ij, &uj) in row.iter().zip(u.iter()) {
-                row_dot += m_ij * uj;
-            }
-            sum += ui * row_dot;
-        }
-        sum
-    }
-
-    fn jacobi_eigenvalues_18(mat: &[[f64; 18]; 18]) -> [f64; 18] {
-        let mut a = *mat;
-        let max_v = max_abs_18(&a);
-        let tol = 1e-14 * max_v.max(1.0);
-
-        for _ in 0..8_000 {
-            let mut p = 0_usize;
-            let mut q = 1_usize;
-            let mut max_off = 0.0_f64;
-            for (i, row) in a.iter().enumerate() {
-                for (j, &val) in row.iter().enumerate().skip(i + 1) {
-                    if val.abs() > max_off {
-                        max_off = val.abs();
-                        p = i;
-                        q = j;
-                    }
-                }
-            }
-            if max_off <= tol {
-                break;
-            }
-            let app = a[p][p];
-            let aqq = a[q][q];
-            let apq = a[p][q];
-            let tau = (aqq - app) / (2.0 * apq);
-            let t = if tau >= 0.0 {
-                1.0 / (tau + (1.0 + tau * tau).sqrt())
-            } else {
-                -1.0 / (-tau + (1.0 + tau * tau).sqrt())
-            };
-            let c = (1.0 + t * t).sqrt().recip();
-            let s = t * c;
-
-            for i in 0..18 {
-                if i != p && i != q {
-                    let aip = a[i][p];
-                    let aiq = a[i][q];
-                    a[i][p] = c * aip - s * aiq;
-                    a[p][i] = a[i][p];
-                    a[i][q] = s * aip + c * aiq;
-                    a[q][i] = a[i][q];
-                }
-            }
-            a[p][p] = app - t * apq;
-            a[q][q] = aqq + t * apq;
-            a[p][q] = 0.0;
-            a[q][p] = 0.0;
-        }
-
-        let mut eigs = [0.0_f64; 18];
-        for (i, out) in eigs.iter_mut().enumerate() {
-            *out = a[i][i];
-        }
-        eigs.sort_by(f64::total_cmp);
-        eigs
-    }
-
-    fn solve_dense_6(a: &mut [[f64; 6]; 6], b: &mut [f64; 6]) -> Result<[f64; 6], FemrError> {
-        for col in 0..6 {
-            let mut piv = col;
-            let mut max_v = a[col][col].abs();
-            for (r, row) in a.iter().enumerate().skip(col + 1) {
-                if row[col].abs() > max_v {
-                    max_v = row[col].abs();
-                    piv = r;
-                }
-            }
-            if max_v <= 1e-18 {
-                return Err(FemrError::DegenerateGeometry(
-                    "singular 6x6 patch matrix".to_string(),
-                ));
-            }
-            a.swap(col, piv);
-            b.swap(col, piv);
-            let diag = a[col][col];
-            for r in (col + 1)..6 {
-                let factor = a[r][col] / diag;
-                for c in col..6 {
-                    a[r][c] -= factor * a[col][c];
-                }
-                b[r] -= factor * b[col];
-            }
-        }
-        let mut x = [0.0_f64; 6];
-        for r in (0..6).rev() {
-            let mut rhs = b[r];
-            for c in (r + 1)..6 {
-                rhs -= a[r][c] * x[c];
-            }
-            x[r] = rhs / a[r][r];
-        }
-        Ok(x)
-    }
+    use crate::test_support::{
+        PATCH_NODES, assemble_patch, jacobi_eigenvalues_18, max_abs_18, quad_form_18, solve_patch,
+    };
 
     #[test]
     fn mitc3_exact_six_zero_eigenvalues_and_3d_rbm() -> Result<(), FemrError> {
@@ -591,68 +476,15 @@ mod tests {
     fn mitc3_shell_patch_test_matches_exact_membrane_and_bending() -> Result<(), FemrError> {
         // 4-triangle irregular patch covering unit square [0, 1] x [0, 1] with an off-center
         // interior node (4) at (0.57, 0.43, 0.0). Thin plate (t = 0.001 => L / t = 1000).
-        let nodes = [
-            [0.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0],
-            [1.0, 1.0, 0.0],
-            [0.0, 1.0, 0.0],
-            [0.57, 0.43, 0.0],
-        ];
-        let tris = [[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]];
-
+        let nodes = PATCH_NODES;
         let t = 0.001_f64;
         let sec = ShellSection::new(t)?;
         let mat = Material::steel_s355(MaterialId(1));
         let e = 210.0e9;
         let nu = 0.3;
 
-        // Assemble full 30x30 stiffness matrix (5 nodes * 6 DOFs).
-        let mut k_global = [[0.0_f64; 30]; 30];
-        for tri in tris {
-            let coords = [nodes[tri[0]], nodes[tri[1]], nodes[tri[2]]];
-            let ke = mitc3_global_stiffness(coords, &sec, &mat)?;
-            for a in 0..3 {
-                for b in 0..3 {
-                    let ga = 6 * tri[a];
-                    let gb = 6 * tri[b];
-                    for r in 0..6 {
-                        for c in 0..6 {
-                            k_global[ga + r][gb + c] += ke[6 * a + r][6 * b + c];
-                        }
-                    }
-                }
-            }
-        }
-
-        // Helper: prescribe boundary nodes 0..4, solve for interior node 4 (DOFs 24..30),
-        // and verify interior node matches exact displacement + total energy matches exact.
-        let run_patch = |u_exact: &[f64; 30]| -> Result<(f64, [f64; 6]), FemrError> {
-            let mut k_ii = [[0.0_f64; 6]; 6];
-            let mut rhs = [0.0_f64; 6];
-            for r in 0..6 {
-                for c in 0..6 {
-                    k_ii[r][c] = k_global[24 + r][24 + c];
-                }
-                let mut f_bc = 0.0_f64;
-                for b_dof in 0..24 {
-                    f_bc -= k_global[24 + r][b_dof] * u_exact[b_dof];
-                }
-                rhs[r] = f_bc;
-            }
-            let u_int = solve_dense_6(&mut k_ii, &mut rhs)?;
-
-            let mut u_full = *u_exact;
-            u_full[24..30].copy_from_slice(&u_int);
-            let mut energy = 0.0_f64;
-            for i in 0..30 {
-                let mut row_dot = 0.0_f64;
-                for j in 0..30 {
-                    row_dot += k_global[i][j] * u_full[j];
-                }
-                energy += 0.5 * u_full[i] * row_dot;
-            }
-            Ok((energy, u_int))
-        };
+        let k_global = assemble_patch(|coords| mitc3_global_stiffness(coords, &sec, &mat))?;
+        let run_patch = |u_exact: &[f64; 30]| solve_patch(&k_global, u_exact);
 
         // 1. Constant-strain membrane patch test: eps_xx, eps_yy, gamma_xy all nonzero.
         let (eps_xx, eps_yy, gamma_xy) = (1.2e-3, -0.5e-3, 0.8e-3);
