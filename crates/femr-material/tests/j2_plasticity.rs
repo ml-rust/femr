@@ -131,14 +131,14 @@ fn hardening_modulus_parameterization_gives_exact_plastic_strain() -> TestResult
 
     // Tangent-modulus parameterization with E_t = E H / (E + H) is the same material.
     let from_et = J2Plasticity::from_tangent_modulus(E, NU, SIGMA_Y, model.tangent_modulus_pa())?;
-    assert!(((from_et.hardening_modulus_pa - h) / h).abs() < 1e-12);
+    assert!(((from_et.hardening_modulus_pa() - h) / h).abs() < 1e-12);
     Ok(())
 }
 
 #[test]
 fn uniaxial_loading_unloading_hysteresis_matches_1d_return_map() -> TestResult {
     let model = bilinear()?;
-    let h = model.hardening_modulus_pa;
+    let h = model.hardening_modulus_pa();
     let eps_y = SIGMA_Y / E;
 
     // Yield point: elastic just below eps_y, plastic with slope E_t just above it.
@@ -252,7 +252,7 @@ fn consistent_tangent_matches_finite_difference() -> TestResult {
         // Elastic unloading returns the elastic stiffness.
         let back = de.map(|v| -0.1 * v);
         let unload = model.update(&upd.state, &back)?;
-        assert_eq!(unload.tangent_pa, model.elastic_stiffness()?);
+        assert_eq!(unload.tangent_pa, model.elastic_stiffness());
     }
     Ok(())
 }
@@ -341,4 +341,25 @@ fn rejects_invalid_parameters() {
             .update(&model.initial_state(), &[f64::NAN, 0.0, 0.0, 0.0, 0.0, 0.0])
             .is_err()
     );
+}
+
+#[test]
+fn repeated_update_is_identical_and_construction_validates() -> TestResult {
+    let model = bilinear()?;
+    let pre: Vector6 = [0.002, -0.0004, -0.0006, 0.0012, -0.0005, 0.0008];
+    let committed = model.update(&model.initial_state(), &pre)?.state;
+    let de: Vector6 = [0.00065, -0.00009, -0.00022, 0.00038, -0.00018, 0.00025];
+    let first = model.update(&committed, &de)?;
+    for _ in 0..3 {
+        assert_eq!(model.update(&committed, &de)?, first);
+    }
+
+    // Invalid parameters fail when the material is built, never at update time.
+    assert!(J2Plasticity::new(f64::NAN, NU, SIGMA_Y, 1.0e9).is_err());
+    assert!(J2Plasticity::new(E, -1.0, SIGMA_Y, 1.0e9).is_err());
+    assert!(J2Plasticity::new(E, NU, f64::INFINITY, 1.0e9).is_err());
+    assert!(J2Plasticity::new(E, NU, SIGMA_Y, f64::NAN).is_err());
+    assert!(J2Plasticity::from_tangent_modulus(E, 0.5, SIGMA_Y, E_T).is_err());
+    assert!(J2Plasticity::from_tangent_modulus(-E, NU, SIGMA_Y, E_T).is_err());
+    Ok(())
 }

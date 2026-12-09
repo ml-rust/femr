@@ -16,16 +16,16 @@ const Q_TRIAL_FLOOR_PA: f64 = 1e-12;
 /// Yield function `f = q - (sigma_y + H * alpha)` with von Mises stress `q = sqrt(3/2 s:s)`
 /// and equivalent plastic strain `alpha`. Uniaxial post-yield tangent is
 /// `E_t = E * H / (E + H)`.
+///
+/// Construction validates the parameters once and caches the isotropic elastic stiffness, so
+/// [`ConstitutiveModel::update`] neither re-validates nor rebuilds it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct J2Plasticity {
-    /// Young's modulus `E` in Pa (`> 0`).
-    pub elastic_modulus_pa: f64,
-    /// Poisson's ratio `nu` (`-1 < nu < 0.5`).
-    pub poisson_ratio: f64,
-    /// Initial uniaxial yield stress `sigma_y` in Pa (`> 0`).
-    pub yield_stress_pa: f64,
-    /// Linear isotropic hardening modulus `H = d(sigma_y)/d(alpha)` in Pa (`>= 0`).
-    pub hardening_modulus_pa: f64,
+    elastic_modulus_pa: f64,
+    poisson_ratio: f64,
+    yield_stress_pa: f64,
+    hardening_modulus_pa: f64,
+    elastic_stiffness_pa: Matrix6,
 }
 
 /// History of a J2 material point.
@@ -43,20 +43,29 @@ pub struct J2State {
 
 impl J2Plasticity {
     /// Creates a material from the isotropic hardening modulus `H`.
+    ///
+    /// Fails unless `E > 0`, `-1 < nu < 0.5`, `sigma_y > 0`, and `H >= 0` (all finite).
     pub fn new(
         elastic_modulus_pa: f64,
         poisson_ratio: f64,
         yield_stress_pa: f64,
         hardening_modulus_pa: f64,
     ) -> Result<Self, MaterialError> {
-        let mat = Self {
+        let elastic_stiffness_pa =
+            elastic_kind(elastic_modulus_pa, poisson_ratio).elasticity_matrix()?;
+        check_positive(yield_stress_pa, "yield_stress_pa")?;
+        if !(hardening_modulus_pa.is_finite() && hardening_modulus_pa >= 0.0) {
+            return Err(MaterialError::InvalidParameter(format!(
+                "hardening_modulus_pa must be finite and >= 0, got {hardening_modulus_pa}"
+            )));
+        }
+        Ok(Self {
             elastic_modulus_pa,
             poisson_ratio,
             yield_stress_pa,
             hardening_modulus_pa,
-        };
-        mat.validate()?;
-        Ok(mat)
+            elastic_stiffness_pa,
+        })
     }
 
     /// Creates a bilinear material from the uniaxial post-yield tangent modulus
@@ -80,17 +89,28 @@ impl J2Plasticity {
         Self::new(elastic_modulus_pa, poisson_ratio, yield_stress_pa, h)
     }
 
-    /// Validates elastic constants, `sigma_y > 0`, and `H >= 0`.
-    pub fn validate(&self) -> Result<(), MaterialError> {
-        self.elastic_kind().validate()?;
-        check_positive(self.yield_stress_pa, "yield_stress_pa")?;
-        if !(self.hardening_modulus_pa.is_finite() && self.hardening_modulus_pa >= 0.0) {
-            return Err(MaterialError::InvalidParameter(format!(
-                "hardening_modulus_pa must be finite and >= 0, got {}",
-                self.hardening_modulus_pa
-            )));
-        }
-        Ok(())
+    /// Young's modulus `E` in Pa.
+    #[must_use]
+    pub const fn elastic_modulus_pa(&self) -> f64 {
+        self.elastic_modulus_pa
+    }
+
+    /// Poisson's ratio `nu` (dimensionless).
+    #[must_use]
+    pub const fn poisson_ratio(&self) -> f64 {
+        self.poisson_ratio
+    }
+
+    /// Initial uniaxial yield stress `sigma_y` in Pa.
+    #[must_use]
+    pub const fn yield_stress_pa(&self) -> f64 {
+        self.yield_stress_pa
+    }
+
+    /// Linear isotropic hardening modulus `H = d(sigma_y)/d(alpha)` in Pa.
+    #[must_use]
+    pub const fn hardening_modulus_pa(&self) -> f64 {
+        self.hardening_modulus_pa
     }
 
     /// Uniaxial post-yield tangent modulus `E_t = E * H / (E + H)` in Pa.
@@ -119,18 +139,20 @@ impl J2Plasticity {
         self.yield_stress_pa + self.hardening_modulus_pa * equivalent_plastic_strain
     }
 
-    /// Isotropic elastic stiffness (Pa).
-    pub fn elastic_stiffness(&self) -> Result<Matrix6, MaterialError> {
-        Ok(self.elastic_kind().elasticity_matrix()?)
+    /// Isotropic elastic stiffness (Pa), computed once at construction.
+    #[must_use]
+    pub const fn elastic_stiffness(&self) -> Matrix6 {
+        self.elastic_stiffness_pa
     }
+}
 
-    fn elastic_kind(&self) -> MaterialKind {
-        MaterialKind::Isotropic {
-            elastic_modulus_pa: self.elastic_modulus_pa,
-            poisson_ratio: self.poisson_ratio,
-            density_kg_m3: 0.0,
-            thermal_coeff_per_k: 0.0,
-        }
+/// Isotropic [`MaterialKind`] carrying only the elastic constants (no density or thermal strain).
+fn elastic_kind(elastic_modulus_pa: f64, poisson_ratio: f64) -> MaterialKind {
+    MaterialKind::Isotropic {
+        elastic_modulus_pa,
+        poisson_ratio,
+        density_kg_m3: 0.0,
+        thermal_coeff_per_k: 0.0,
     }
 }
 
@@ -147,8 +169,7 @@ impl ConstitutiveModel for J2Plasticity {
         strain_increment: &Vector6,
     ) -> Result<MaterialPointUpdate<Self::State>, MaterialError> {
         check_finite_slice(strain_increment, "strain_increment")?;
-        self.validate()?;
-        let d_elastic = self.elastic_stiffness()?;
+        let d_elastic = self.elastic_stiffness_pa;
 
         let mut strain = state.strain;
         for (e, de) in strain.iter_mut().zip(strain_increment.iter()) {

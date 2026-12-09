@@ -222,7 +222,7 @@ fn small_strain_limit_equals_linear_elasticity() -> TestResult {
     for model in &models() {
         let lin =
             isotropic_from_mu_kappa(model.initial_shear_modulus_pa(), model.bulk_modulus_pa())?;
-        let d = lin.stiffness()?;
+        let d = lin.stiffness();
         let scale = d.iter().flatten().fold(0.0_f64, |m, v| m.max(v.abs()));
 
         // Tangents at F = I equal the isotropic elasticity matrix.

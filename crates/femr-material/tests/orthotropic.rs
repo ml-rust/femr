@@ -64,7 +64,7 @@ fn rotated_stiffness_is_symmetric_and_permutes_axes() -> TestResult {
 
     // 90 degrees about Z: material axis 1 points along global Y.
     let rz = LinearElastic::with_orientation(printed_pla(), rotation_about_z(FRAC_PI_2))?;
-    let dz = rz.stiffness()?;
+    let dz = rz.stiffness();
     let scale = d[0][0];
     assert!((dz[1][1] - d[0][0]).abs() / scale < 1e-12);
     assert!((dz[0][0] - d[1][1]).abs() / scale < 1e-12);
@@ -74,7 +74,7 @@ fn rotated_stiffness_is_symmetric_and_permutes_axes() -> TestResult {
 
     // Generic orientation stays symmetric and conserves strain energy.
     let ry = LinearElastic::with_orientation(printed_pla(), rotation_about_y(0.37))?;
-    let dg = ry.stiffness()?;
+    let dg = ry.stiffness();
     for r in 0..6 {
         for c in 0..6 {
             assert!((dg[r][c] - dg[c][r]).abs() / scale < 1e-14);
@@ -180,5 +180,54 @@ fn goodman_safety_factor_matches_hand_calculation() -> TestResult {
         ..spec
     };
     assert!(bad.validate().is_err());
+    Ok(())
+}
+
+#[test]
+fn repeated_update_is_identical_and_construction_validates() -> TestResult {
+    let mat = LinearElastic::with_orientation(printed_pla(), rotation_about_y(0.37))?;
+    let eps = [1e-4, -2e-4, 3e-4, 5e-5, -4e-5, 6e-5];
+    let committed = mat.update(&mat.initial_state(), &eps)?.state;
+    let first = mat.update(&committed, &eps)?;
+    for _ in 0..3 {
+        assert_eq!(mat.update(&committed, &eps)?, first);
+    }
+    assert_eq!(first.tangent_pa, mat.stiffness());
+
+    // Invalid parameters fail when the material is built, never at update time.
+    let MaterialKind::Orthotropic {
+        ey_pa,
+        g_xy_pa,
+        g_yz_pa,
+        g_xz_pa,
+        density_kg_m3,
+        ..
+    } = printed_pla()
+    else {
+        return Err("printed_pla must be orthotropic".into());
+    };
+    let non_positive_definite = MaterialKind::Orthotropic {
+        ex_pa: ey_pa,
+        ey_pa,
+        ez_pa: ey_pa,
+        nu_xy: 0.8,
+        nu_yz: 0.8,
+        nu_xz: 0.8,
+        g_xy_pa,
+        g_yz_pa,
+        g_xz_pa,
+        density_kg_m3,
+    };
+    assert!(LinearElastic::new(non_positive_definite).is_err());
+    let incompressible = MaterialKind::Isotropic {
+        elastic_modulus_pa: 210.0e9,
+        poisson_ratio: 0.5,
+        density_kg_m3: 7850.0,
+        thermal_coeff_per_k: 1.2e-5,
+    };
+    assert!(LinearElastic::new(incompressible).is_err());
+    assert!(LinearElastic::with_orientation(incompressible, rotation_about_z(0.2)).is_err());
+    let reflection = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]];
+    assert!(LinearElastic::with_orientation(printed_pla(), reflection).is_err());
     Ok(())
 }

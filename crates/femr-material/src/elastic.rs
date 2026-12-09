@@ -16,12 +16,14 @@ const IDENTITY_3: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 
 /// Elastic constants come from [`femr_core::MaterialKind`] in principal material axes. The
 /// orientation maps material-frame vectors to the global frame (`v_global = Q * v_material`,
 /// so the columns of `Q` are the material axes in global coordinates).
+///
+/// Construction validates the constants and the rotation once and caches the global-frame
+/// stiffness, so [`ConstitutiveModel::update`] neither re-validates nor rebuilds it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LinearElastic {
-    /// Elastic constants in principal material axes (Pa).
-    pub kind: MaterialKind,
-    /// Proper orthogonal rotation `Q` from material to global axes.
-    pub orientation_q: [[f64; 3]; 3],
+    kind: MaterialKind,
+    orientation_q: [[f64; 3]; 3],
+    stiffness_pa: Matrix6,
 }
 
 /// History of a linear elastic material point: total strain and stress.
@@ -35,28 +37,40 @@ pub struct ElasticState {
 
 impl LinearElastic {
     /// Creates a material with principal axes aligned to the global axes.
+    ///
+    /// Fails if the elastic constants are inadmissible.
     pub fn new(kind: MaterialKind) -> Result<Self, MaterialError> {
         Self::with_orientation(kind, IDENTITY_3)
     }
 
     /// Creates a material whose principal axes are rotated by `orientation_q`.
+    ///
+    /// Fails if the elastic constants are inadmissible or `orientation_q` is not a proper
+    /// rotation (`Q^T Q = I`, `det(Q) = +1`).
     pub fn with_orientation(
         kind: MaterialKind,
         orientation_q: [[f64; 3]; 3],
     ) -> Result<Self, MaterialError> {
-        let mat = Self {
+        let d_mat = kind.elasticity_matrix()?;
+        validate_rotation(&orientation_q)?;
+        let m = bond_stress_matrix(&orientation_q);
+        Ok(Self {
             kind,
             orientation_q,
-        };
-        mat.validate()?;
-        Ok(mat)
+            stiffness_pa: congruence(&m, &d_mat),
+        })
     }
 
-    /// Validates elastic constants and checks that `Q` is a proper rotation
-    /// (`Q^T Q = I`, `det(Q) = +1`).
-    pub fn validate(&self) -> Result<(), MaterialError> {
-        self.kind.validate()?;
-        validate_rotation(&self.orientation_q)
+    /// Elastic constants in principal material axes (Pa).
+    #[must_use]
+    pub const fn kind(&self) -> MaterialKind {
+        self.kind
+    }
+
+    /// Proper orthogonal rotation `Q` from material to global axes.
+    #[must_use]
+    pub const fn orientation_q(&self) -> [[f64; 3]; 3] {
+        self.orientation_q
     }
 
     /// Stiffness `D_material` (Pa) in principal material axes.
@@ -114,12 +128,10 @@ impl LinearElastic {
     }
 
     /// Global-frame stiffness `D_global = M(Q) * D_material * M(Q)^T` (Pa) via the 3D Bond
-    /// transformation.
-    pub fn stiffness(&self) -> Result<Matrix6, MaterialError> {
-        validate_rotation(&self.orientation_q)?;
-        let d_mat = self.material_stiffness()?;
-        let m = bond_stress_matrix(&self.orientation_q);
-        Ok(congruence(&m, &d_mat))
+    /// transformation, computed once at construction.
+    #[must_use]
+    pub const fn stiffness(&self) -> Matrix6 {
+        self.stiffness_pa
     }
 }
 
@@ -136,7 +148,7 @@ impl ConstitutiveModel for LinearElastic {
         strain_increment: &Vector6,
     ) -> Result<MaterialPointUpdate<Self::State>, MaterialError> {
         check_finite_slice(strain_increment, "strain_increment")?;
-        let d = self.stiffness()?;
+        let d = self.stiffness_pa;
         let mut strain = state.strain;
         for (e, de) in strain.iter_mut().zip(strain_increment.iter()) {
             *e += de;
