@@ -74,7 +74,7 @@ fn scatter_scalar_expanded<const N: usize>(
 }
 
 #[inline]
-fn poll_cancel(ei: usize, cancel: Option<&AtomicBool>) -> Result<(), FemrError> {
+pub(crate) fn poll_cancel(ei: usize, cancel: Option<&AtomicBool>) -> Result<(), FemrError> {
     if ei & 63 == 0 {
         check_cancelled(cancel)?;
     }

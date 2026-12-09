@@ -10,21 +10,30 @@ use femr_elements::{tet_min_scaled_jacobian, tet_signed_volume6, tet10_min_gauss
 use crate::solid::vec3::{norm3, scale3, sub3};
 
 /// Material assignment for the elements of a tetrahedral mesh.
+///
+/// `M` is the material model: [`SolidMaterial`] (default) for the linear solvers, or a
+/// constitutive model such as `femr_material::J2Plasticity` for
+/// [`solve_tet_elastoplastic`](crate::solid::solve_tet_elastoplastic).
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum TetMaterials<'a> {
+pub enum TetMaterials<'a, M = SolidMaterial> {
     /// One material for every element.
-    Uniform(&'a SolidMaterial),
+    Uniform(&'a M),
     /// Per-element material indices into `materials`.
     PerElement {
         /// Material table.
-        materials: &'a [SolidMaterial],
+        materials: &'a [M],
         /// Material index for each element (`len == element_count`).
         element_material: &'a [usize],
     },
 }
 
-impl<'a> TetMaterials<'a> {
-    pub(crate) fn resolve(self, n_elements: usize) -> Result<ResolvedMaterials<'a>, FemrError> {
+impl<'a, M> TetMaterials<'a, M> {
+    /// Validates the assignment against `n_elements` and returns the material table with the
+    /// optional per-element index slice (every index `< table.len()`).
+    pub(crate) fn table(
+        self,
+        n_elements: usize,
+    ) -> Result<(&'a [M], Option<&'a [usize]>), FemrError> {
         let (materials, ids) = match self {
             Self::Uniform(m) => (std::slice::from_ref(m), None),
             Self::PerElement {
@@ -53,6 +62,13 @@ impl<'a> TetMaterials<'a> {
                 }
             }
         }
+        Ok((materials, ids))
+    }
+}
+
+impl<'a> TetMaterials<'a> {
+    pub(crate) fn resolve(self, n_elements: usize) -> Result<ResolvedMaterials<'a>, FemrError> {
+        let (materials, ids) = self.table(n_elements)?;
         let mut d_mats = Vec::with_capacity(materials.len());
         for mat in materials {
             d_mats.push(mat.elasticity_matrix()?);
@@ -93,13 +109,17 @@ impl ResolvedMaterials<'_> {
     }
 }
 
-/// Linear elastic tetrahedral structural problem: mesh, materials, supports, and loads.
+/// Tetrahedral structural problem: mesh, materials, supports, and loads.
+///
+/// `M` is the material model: [`SolidMaterial`] (default) for the linear solvers, or
+/// `femr_material::J2Plasticity` for
+/// [`solve_tet_elastoplastic`](crate::solid::solve_tet_elastoplastic).
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct TetStructuralProblem<'a> {
+pub struct TetStructuralProblem<'a, M = SolidMaterial> {
     /// Tetrahedral mesh (meters).
     pub mesh: &'a TetMesh,
     /// Element material assignment.
-    pub materials: TetMaterials<'a>,
+    pub materials: TetMaterials<'a, M>,
     /// Displacement supports.
     pub supports: &'a [SolidSupport],
     /// Concentrated nodal forces.
@@ -108,14 +128,10 @@ pub struct TetStructuralProblem<'a> {
     pub tractions: &'a [SurfaceTraction],
 }
 
-impl<'a> TetStructuralProblem<'a> {
+impl<'a, M> TetStructuralProblem<'a, M> {
     /// Creates an unloaded single-material problem.
     #[must_use]
-    pub const fn new(
-        mesh: &'a TetMesh,
-        material: &'a SolidMaterial,
-        supports: &'a [SolidSupport],
-    ) -> Self {
+    pub const fn new(mesh: &'a TetMesh, material: &'a M, supports: &'a [SolidSupport]) -> Self {
         Self {
             mesh,
             materials: TetMaterials::Uniform(material),
@@ -139,7 +155,7 @@ impl<'a> TetStructuralProblem<'a> {
 
     /// Returns this problem with a per-element material assignment.
     #[must_use]
-    pub fn with_materials(mut self, materials: TetMaterials<'a>) -> Self {
+    pub fn with_materials(mut self, materials: TetMaterials<'a, M>) -> Self {
         self.materials = materials;
         self
     }

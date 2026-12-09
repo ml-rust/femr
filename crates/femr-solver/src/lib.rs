@@ -1,6 +1,6 @@
 //! Global stiffness and mass assembly, linear static solver, P-Delta geometric nonlinear solver,
 //! generalized eigenproblem modal analysis (`K phi = omega^2 M phi`), and `Tet4`/`Tet10` solid
-//! static, modal, buckling, and thermal solvers on `numr::Runtime`.
+//! static, modal, buckling, thermal, and J2 elastoplastic solvers on `numr::Runtime`.
 
 #![forbid(unsafe_code)]
 
@@ -56,14 +56,15 @@ pub use response_spectrum::{
 };
 pub use solid::{
     LineSearch, LoadStepSummary, NewtonConfig, NewtonSolution, NonlinearProblem,
-    SparsePreconditioner, TetBucklingSolution, TetMaterials, TetMeshQuality, TetModalSolution,
-    TetStaticConfig, TetStaticSolution, TetStressField, TetStructuralProblem, TetThermalProblem,
-    TetThermalSolution, assemble_tet_conductance_csr, assemble_tet_geometric_stiffness_csr,
+    SparsePreconditioner, TetBucklingSolution, TetElastoplasticProblem, TetElastoplasticSolution,
+    TetMaterials, TetMeshQuality, TetModalSolution, TetPlasticStepSummary, TetStaticConfig,
+    TetStaticSolution, TetStressField, TetStructuralProblem, TetThermalProblem, TetThermalSolution,
+    assemble_tet_conductance_csr, assemble_tet_geometric_stiffness_csr,
     assemble_tet_heat_flux_vector, assemble_tet_load_vector, assemble_tet_mass_csr,
     assemble_tet_stiffness_csr, build_bearing_nodal_loads, build_centrifugal_nodal_loads,
     build_torque_nodal_loads, check_tet_supports, recover_tet_stresses, solve_nonlinear_static,
-    solve_tet_buckling, solve_tet_modal, solve_tet_static, solve_tet_thermal, tet_mesh_quality,
-    tet_reaction_equilibrium,
+    solve_tet_buckling, solve_tet_elastoplastic, solve_tet_modal, solve_tet_static,
+    solve_tet_thermal, tet_mesh_quality, tet_reaction_equilibrium,
 };
 pub use sparse::{SPARSE_DOF_THRESHOLD, SparseCsrMatrix};
 pub use static_solver::{

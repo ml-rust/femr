@@ -1,6 +1,6 @@
 //! Tetrahedral (`Tet4`/`Tet10`) continuum solid analysis: CSR assembly, linear static,
-//! natural-frequency modal, linearized buckling, steady-state thermal, and nonlinear static
-//! Newton-Raphson solvers on `numr`.
+//! natural-frequency modal, linearized buckling, steady-state thermal, nonlinear static
+//! Newton-Raphson, and J2 elastoplastic static solvers on `numr`.
 
 mod csr;
 pub(crate) mod vec3;
@@ -10,6 +10,7 @@ pub mod eigen;
 pub mod linear;
 pub mod loads;
 pub mod nonlinear;
+pub mod plastic;
 pub mod problem;
 pub mod static_solve;
 pub mod stress;
@@ -28,6 +29,10 @@ pub use loads::{
 pub use nonlinear::{
     LineSearch, LoadStepSummary, NewtonConfig, NewtonSolution, NonlinearProblem,
     solve_nonlinear_static,
+};
+pub use plastic::{
+    TetElastoplasticProblem, TetElastoplasticSolution, TetPlasticStepSummary,
+    solve_tet_elastoplastic,
 };
 pub use problem::{
     TetMaterials, TetMeshQuality, TetStructuralProblem, TetThermalProblem, check_tet_supports,

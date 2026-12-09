@@ -410,6 +410,50 @@ pub fn tet10_gauss_stresses(
     out
 }
 
+/// Writes the row-major `6 x 3n` small-strain strain-displacement matrix `B` for the `n` nodal
+/// shape-function gradients `grads` (`[dN_i/dx, dN_i/dy, dN_i/dz]`, as returned by
+/// [`tet4_shape_gradients`] or [`tet10_jacobian`]), so that `eps = B u_e` in Voigt order
+/// `[xx, yy, zz, xy, yz, xz]` with engineering shear strains.
+///
+/// Fails unless `b_out.len() == 18 * grads.len()`.
+pub fn tet_strain_displacement_matrix(
+    grads: &[[f64; 3]],
+    b_out: &mut [f64],
+) -> Result<(), FemrError> {
+    if b_out.len() != 18 * grads.len() {
+        return Err(FemrError::InvalidParameter(format!(
+            "B-matrix buffer length {} must be 18 * node count ({})",
+            b_out.len(),
+            18 * grads.len()
+        )));
+    }
+    b_matrix_at_grads(grads, b_out);
+    Ok(())
+}
+
+/// Accumulates the upper triangle (`j >= i`) of `B^T (d dv) B` into the row-major
+/// `edof x edof` matrix `ke`, for a row-major `6 x edof` matrix `b` from
+/// [`tet_strain_displacement_matrix`]; entries below the diagonal are left untouched.
+///
+/// Fails unless `b.len() == 6 * edof` with `edof <= 30` and `ke.len() == edof * edof`.
+pub fn tet_accumulate_bt_d_b_upper(
+    b: &[f64],
+    d: &[[f64; 6]; 6],
+    dv: f64,
+    ke: &mut [f64],
+) -> Result<(), FemrError> {
+    let edof = b.len() / 6;
+    if b.len() != 6 * edof || edof == 0 || edof > 30 || ke.len() != edof * edof {
+        return Err(FemrError::InvalidParameter(format!(
+            "B^T D B accumulation needs b.len() = 6 * edof (edof <= 30) and ke.len() = edof^2, got b.len() = {}, ke.len() = {}",
+            b.len(),
+            ke.len()
+        )));
+    }
+    add_bt_d_b(b, d, dv, edof, ke);
+    Ok(())
+}
+
 /// Extrapolates `Tet10` Gauss-point stresses to the 4 corner nodes with the inverse of the
 /// linear Gauss-point interpolation, then to the 6 midside nodes by edge averaging.
 #[must_use]

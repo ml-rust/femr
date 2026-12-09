@@ -278,6 +278,7 @@ version = "0.5.0"
 dependencies = [
  "femr-core",
  "femr-elements",
+ "femr-material",
  "numr",
  "thiserror",
 ]
