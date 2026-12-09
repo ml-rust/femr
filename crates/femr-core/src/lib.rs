@@ -6,6 +6,7 @@ pub mod ids;
 pub mod material;
 pub mod model;
 pub mod section;
+pub mod solid;
 
 pub use error::FemrError;
 pub use ids::{ElementId, LoadCaseId, MaterialId, NodeId, SectionId};
@@ -15,3 +16,7 @@ pub use model::{
     NodalLoad, Node, StructuralModel,
 };
 pub use section::{BeamSection, Section, SectionKind, ShellSection};
+pub use solid::{
+    FixedTemperature, SolidMaterial, SolidNodalLoad, SolidSupport, SurfaceHeatFlux,
+    SurfaceTraction, TetElements, TetMesh, TetOrder, sorted_edge_key,
+};
