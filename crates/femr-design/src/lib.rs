@@ -4,6 +4,7 @@
 
 pub mod concrete;
 pub mod error;
+pub mod foundation;
 pub mod pack;
 pub mod rebar;
 pub mod steel;
@@ -13,6 +14,11 @@ pub use concrete::{
     design_rc_beam,
 };
 pub use error::DesignError;
+pub use foundation::{
+    CONCRETE_UNIT_WEIGHT_KN_M3, PileCoordinate, PileGroupInput, PileGroupResult, PileReaction,
+    PunchingShearCode, ShallowFootingInput, ShallowFootingResult, check_pile_group,
+    check_shallow_footing,
+};
 pub use pack::{DesignCodePack, builtin_ids};
 pub use rebar::{
     BarBendingSchedule, BarShapeCode, RebarEntry, STEEL_DENSITY_KG_M3, generate_beam_rebar_cage,
