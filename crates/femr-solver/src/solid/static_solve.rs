@@ -21,6 +21,7 @@ use crate::solid::problem::{
     validate_mesh,
 };
 use crate::solid::stress::recover_stresses;
+use crate::solid::vec3::nodal_displacements;
 use crate::sparse::SparseCsrMatrix;
 use crate::tensor_bridge::check_float_dtype;
 
@@ -204,14 +205,7 @@ where
     let report =
         reaction_equilibrium_report(&k_global, &mesh.nodes, &fixed, &f_global, &full_u, [0.0; 3])?;
 
-    let mut displacements_m = Vec::with_capacity(n_nodes);
-    let mut max_displacement_m = 0.0_f64;
-    for chunk in full_u.as_chunks::<3>().0 {
-        let disp = [chunk[0], chunk[1], chunk[2]];
-        max_displacement_m = max_displacement_m
-            .max((disp[0] * disp[0] + disp[1] * disp[1] + disp[2] * disp[2]).sqrt());
-        displacements_m.push(disp);
-    }
+    let (displacements_m, max_displacement_m) = nodal_displacements(&full_u);
 
     let stress = recover_stresses(mesh, &mats, &full_u)?;
     let max_von_mises_pa = stress

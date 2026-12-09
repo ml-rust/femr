@@ -33,3 +33,11 @@ pub(crate) fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 pub(crate) fn norm3(a: [f64; 3]) -> f64 {
     dot3(a, a).sqrt()
 }
+
+/// Splits a flat displacement vector into per-node `[ux, uy, uz]` triples and returns them with
+/// the largest triple magnitude.
+pub(crate) fn nodal_displacements(u: &[f64]) -> (Vec<[f64; 3]>, f64) {
+    let triples = u.as_chunks::<3>().0;
+    let max_magnitude = triples.iter().map(|c| norm3(*c)).fold(0.0_f64, f64::max);
+    (triples.to_vec(), max_magnitude)
+}
