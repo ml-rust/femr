@@ -1,26 +1,25 @@
 //! Analytical and NAFEMS verification gates for `Tet4`/`Tet10` solid static, modal, buckling,
 //! thermal, reaction-equilibrium, and load-builder routines.
 
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use common::{EPS, TestResult, cpu, face_tris_where, nodes_where};
 use femr_core::{
     FemrError, FixedTemperature, SolidMaterial, SolidNodalLoad, SolidSupport, SurfaceTraction,
     TetElements, TetMesh, sorted_edge_key,
 };
 use femr_solver::{
-    CpuDevice, CpuRuntime, DType, Runtime, SolveOptions, SparsePreconditioner, TetMaterials,
-    TetStaticConfig, TetStructuralProblem, TetThermalProblem, assemble_tet_stiffness_csr,
+    CpuRuntime, DType, SolveOptions, SparsePreconditioner, TetMaterials, TetStaticConfig,
+    TetStructuralProblem, TetThermalProblem, assemble_tet_stiffness_csr,
     build_centrifugal_nodal_loads, build_torque_nodal_loads, check_tet_supports,
     solve_tet_buckling, solve_tet_modal, solve_tet_static, solve_tet_thermal, tet_mesh_quality,
     tet_reaction_equilibrium,
 };
-
-type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-const EPS: f64 = 1e-9;
 
 /// Builds a structured 5-tetrahedra-per-cell mesh on the unit parameter cube mapped through
 /// `map`, returning the mesh and the parameter coordinates of every node. `Tet10` midside nodes
@@ -118,39 +117,6 @@ fn mapped_tet_mesh(
 fn box_mesh(dims: [f64; 3], n: [usize; 3], quadratic: bool) -> Result<TetMesh, FemrError> {
     let map = move |p: [f64; 3]| [dims[0] * p[0], dims[1] * p[1], dims[2] * p[2]];
     Ok(mapped_tet_mesh(n, quadratic, &map)?.0)
-}
-
-fn nodes_where(mesh: &TetMesh, pred: impl Fn([f64; 3]) -> bool) -> BTreeSet<usize> {
-    mesh.nodes
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &p)| pred(p).then_some(i))
-        .collect()
-}
-
-/// Returns corner triangles of element faces whose three corners all satisfy `pred`.
-fn face_triangles(mesh: &TetMesh, pred: impl Fn([f64; 3]) -> bool) -> Vec<[usize; 3]> {
-    let mut out = Vec::new();
-    for ei in 0..mesh.element_count() {
-        let Some(e) = mesh.elements.element(ei) else {
-            continue;
-        };
-        for tri in [
-            [e[0], e[2], e[1]],
-            [e[0], e[1], e[3]],
-            [e[1], e[2], e[3]],
-            [e[2], e[0], e[3]],
-        ] {
-            if tri.iter().all(|&ni| pred(mesh.nodes[ni])) {
-                out.push(tri);
-            }
-        }
-    }
-    out
-}
-
-fn cpu() -> <CpuRuntime as Runtime>::Client {
-    CpuRuntime::default_client(&CpuDevice::new())
 }
 
 fn norm(a: [f64; 3]) -> f64 {
@@ -280,7 +246,7 @@ fn cantilever_tet10_tip_deflection_matches_beam_theory_f64_and_f32() -> TestResu
         },
     ];
     let tractions = vec![SurfaceTraction {
-        triangles: face_triangles(&mesh, |p| (p[0] - length).abs() < EPS),
+        triangles: face_tris_where(&mesh, |p| (p[0] - length).abs() < EPS),
         traction_pa: [0.0, 0.0, -force_n / (width * height)],
     }];
     assert!(!tractions[0].triangles.is_empty());
@@ -450,7 +416,7 @@ fn nafems_le10_elliptic_plate_sigma_yy_at_d() -> TestResult {
         },
     ];
     let tractions = vec![SurfaceTraction {
-        triangles: face_triangles(&mesh, |p| (p[2] - thickness).abs() < EPS),
+        triangles: face_tris_where(&mesh, |p| (p[2] - thickness).abs() < EPS),
         traction_pa: [0.0, 0.0, -1.0e6],
     }];
     assert!(!tractions[0].triangles.is_empty());
@@ -562,7 +528,7 @@ fn modal_thermal_and_buckling_analytical_gates() -> TestResult {
         p[0].abs() < EPS
     }))];
     let comp = vec![SurfaceTraction {
-        triangles: face_triangles(&buck_mesh, |p| (p[0] - length).abs() < EPS),
+        triangles: face_tris_where(&buck_mesh, |p| (p[0] - length).abs() < EPS),
         traction_pa: [-1.0e6, 0.0, 0.0],
     }];
     let buck = solve_tet_buckling::<CpuRuntime>(
@@ -589,7 +555,7 @@ fn euler_column_buckling_matches_fixed_free_theory() -> TestResult {
             p[0].abs() < EPS
         }))];
         let tractions = vec![SurfaceTraction {
-            triangles: face_triangles(&mesh, |p| (p[0] - length).abs() < EPS),
+            triangles: face_tris_where(&mesh, |p| (p[0] - length).abs() < EPS),
             traction_pa: [-ref_load / (b * h), 0.0, 0.0],
         }];
         let problem = TetStructuralProblem::new(&mesh, &mat, &supports).with_loads(&[], &tractions);
@@ -682,7 +648,7 @@ fn high_dof_axial_bar_matches_exact_elongation() -> TestResult {
         },
     ];
     let tractions = vec![SurfaceTraction {
-        triangles: face_triangles(&mesh, |p| (p[0] - length).abs() < EPS),
+        triangles: face_tris_where(&mesh, |p| (p[0] - length).abs() < EPS),
         traction_pa: [sigma, 0.0, 0.0],
     }];
     let problem = TetStructuralProblem::new(&mesh, &mat, &supports).with_loads(&[], &tractions);
@@ -744,7 +710,7 @@ fn multimaterial_series_bar_matches_compliance_sum() -> TestResult {
         },
     ];
     let tractions = vec![SurfaceTraction {
-        triangles: face_triangles(&mesh, |p| (p[0] - length).abs() < EPS),
+        triangles: face_tris_where(&mesh, |p| (p[0] - length).abs() < EPS),
         traction_pa: [force / (width * height), 0.0, 0.0],
     }];
     let problem = TetStructuralProblem::new(&mesh, &materials[0], &supports)
@@ -816,7 +782,7 @@ fn reaction_equilibrium_balances_off_axis_load_and_torque_couple() -> TestResult
         force_n: [35.0, -45.0, 60.0],
     }];
     let tractions = vec![SurfaceTraction {
-        triangles: face_triangles(&mesh, |p| (p[0] - length).abs() < EPS),
+        triangles: face_tris_where(&mesh, |p| (p[0] - length).abs() < EPS),
         traction_pa: [1.5e6, 0.8e6, -1.2e6],
     }];
     let config = TetStaticConfig {

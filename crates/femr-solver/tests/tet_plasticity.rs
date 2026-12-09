@@ -5,141 +5,19 @@
 //! Inputs ported from millimetre/MPa references are converted to SI: `1 mm = 1e-3 m`,
 //! `1 MPa = 1e6 Pa`; forces (`MPa * mm^2 = N = Pa * m^2`) and strains are unchanged.
 
-use std::collections::{BTreeMap, BTreeSet};
+mod common;
+
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use femr_core::{
-    FemrError, SolidMaterial, SolidSupport, SurfaceTraction, TetElements, TetMesh, sorted_edge_key,
-};
+use common::{EPS, TestResult, box_mesh_order, cpu, face_tris_where, nodes_where};
+use femr_core::{FemrError, SolidMaterial, SolidSupport, SurfaceTraction, TetMesh};
 use femr_material::J2Plasticity;
 use femr_solver::{
-    CpuDevice, CpuRuntime, NewtonConfig, NonlinearProblem, Runtime, SolveOptions,
-    TetElastoplasticProblem, TetElastoplasticSolution, TetMaterials, TetStaticConfig,
-    TetStructuralProblem, solve_tet_elastoplastic, solve_tet_static,
+    CpuRuntime, NewtonConfig, NonlinearProblem, SolveOptions, TetElastoplasticProblem,
+    TetElastoplasticSolution, TetMaterials, TetStaticConfig, TetStructuralProblem,
+    solve_tet_elastoplastic, solve_tet_static,
 };
-
-type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-const EPS: f64 = 1e-9;
-
-/// Structured 5-tetrahedra-per-cell box mesh `[0, dims]` with `n` cells per axis; `Tet10`
-/// midside nodes sit at edge midpoints.
-fn box_mesh(dims: [f64; 3], n: [usize; 3], quadratic: bool) -> Result<TetMesh, FemrError> {
-    let [nx, ny, nz] = n;
-    let stride_y = nx + 1;
-    let stride_z = (nx + 1) * (ny + 1);
-    let idx = |ix: usize, iy: usize, iz: usize| iz * stride_z + iy * stride_y + ix;
-
-    let mut nodes = Vec::with_capacity((nx + 1) * (ny + 1) * (nz + 1));
-    for iz in 0..=nz {
-        for iy in 0..=ny {
-            for ix in 0..=nx {
-                nodes.push([
-                    dims[0] * ix as f64 / nx as f64,
-                    dims[1] * iy as f64 / ny as f64,
-                    dims[2] * iz as f64 / nz as f64,
-                ]);
-            }
-        }
-    }
-
-    let mut tets = Vec::with_capacity(nx * ny * nz * 5);
-    for iz in 0..nz {
-        for iy in 0..ny {
-            for ix in 0..nx {
-                let v000 = idx(ix, iy, iz);
-                let v100 = idx(ix + 1, iy, iz);
-                let v010 = idx(ix, iy + 1, iz);
-                let v110 = idx(ix + 1, iy + 1, iz);
-                let v001 = idx(ix, iy, iz + 1);
-                let v101 = idx(ix + 1, iy, iz + 1);
-                let v011 = idx(ix, iy + 1, iz + 1);
-                let v111 = idx(ix + 1, iy + 1, iz + 1);
-                let cell = if (ix + iy + iz).is_multiple_of(2) {
-                    [
-                        [v000, v100, v010, v001],
-                        [v110, v010, v100, v111],
-                        [v101, v100, v001, v111],
-                        [v011, v001, v010, v111],
-                        [v100, v010, v001, v111],
-                    ]
-                } else {
-                    [
-                        [v100, v110, v000, v101],
-                        [v010, v000, v110, v011],
-                        [v001, v101, v000, v011],
-                        [v111, v110, v101, v011],
-                        [v000, v110, v011, v101],
-                    ]
-                };
-                tets.extend_from_slice(&cell);
-            }
-        }
-    }
-
-    let elements = if quadratic {
-        let mut mids: BTreeMap<(usize, usize), usize> = BTreeMap::new();
-        let mut get_mid = |nodes: &mut Vec<[f64; 3]>, a: usize, b: usize| -> usize {
-            *mids.entry(sorted_edge_key(a, b)).or_insert_with(|| {
-                let (pa, pb) = (nodes[a], nodes[b]);
-                nodes.push([
-                    0.5 * (pa[0] + pb[0]),
-                    0.5 * (pa[1] + pb[1]),
-                    0.5 * (pa[2] + pb[2]),
-                ]);
-                nodes.len() - 1
-            })
-        };
-        let mut tet10 = Vec::with_capacity(tets.len());
-        for &[n0, n1, n2, n3] in &tets {
-            let m01 = get_mid(&mut nodes, n0, n1);
-            let m12 = get_mid(&mut nodes, n1, n2);
-            let m20 = get_mid(&mut nodes, n2, n0);
-            let m03 = get_mid(&mut nodes, n0, n3);
-            let m13 = get_mid(&mut nodes, n1, n3);
-            let m23 = get_mid(&mut nodes, n2, n3);
-            tet10.push([n0, n1, n2, n3, m01, m12, m20, m03, m13, m23]);
-        }
-        TetElements::Tet10(tet10)
-    } else {
-        TetElements::Tet4(tets)
-    };
-    TetMesh::new(nodes, elements)
-}
-
-fn nodes_where(mesh: &TetMesh, pred: impl Fn([f64; 3]) -> bool) -> BTreeSet<usize> {
-    mesh.nodes
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &p)| pred(p).then_some(i))
-        .collect()
-}
-
-/// Corner triangles of element faces whose three corners all satisfy `pred`.
-fn face_triangles(mesh: &TetMesh, pred: impl Fn([f64; 3]) -> bool) -> Vec<[usize; 3]> {
-    let mut out = Vec::new();
-    for ei in 0..mesh.element_count() {
-        let Some(e) = mesh.elements.element(ei) else {
-            continue;
-        };
-        for tri in [
-            [e[0], e[2], e[1]],
-            [e[0], e[1], e[3]],
-            [e[1], e[2], e[3]],
-            [e[2], e[0], e[3]],
-        ] {
-            if tri.iter().all(|&ni| pred(mesh.nodes[ni])) {
-                out.push(tri);
-            }
-        }
-    }
-    out
-}
-
-fn cpu() -> <CpuRuntime as Runtime>::Client {
-    CpuRuntime::default_client(&CpuDevice::new())
-}
 
 /// Symmetry supports of a box with corner at the origin: `z = 0` in Z, `x = 0` in X, `y = 0`
 /// in Y (statically determinate uniaxial restraint).
@@ -178,12 +56,12 @@ fn solve_uniaxial_bar(
     sigma_pa: f64,
     config: &NewtonConfig,
 ) -> Result<(TetElastoplasticSolution, f64), Box<dyn std::error::Error>> {
-    let mesh = box_mesh([BAR_WIDTH_M, BAR_WIDTH_M, BAR_LENGTH_M], [2, 2, 4], false)?;
+    let mesh = box_mesh_order([BAR_WIDTH_M, BAR_WIDTH_M, BAR_LENGTH_M], [2, 2, 4], false)?;
     let material = J2Plasticity::new(BAR_E_PA, 0.3, BAR_YIELD_PA, BAR_H_PA)?;
     let supports = symmetry_supports(&mesh);
     let on_top = |p: [f64; 3]| (p[2] - BAR_LENGTH_M).abs() < EPS;
     let tractions = vec![SurfaceTraction {
-        triangles: face_triangles(&mesh, on_top),
+        triangles: face_tris_where(&mesh, on_top),
         traction_pa: [0.0, 0.0, sigma_pa],
     }];
     let problem =
@@ -254,7 +132,7 @@ fn elastoplastic_j2_uniaxial_bilinear_curve_exact() -> TestResult {
     let eps_y = sigma_y / e;
     let eps_target = 0.005;
     let material = J2Plasticity::from_tangent_modulus(e, nu, sigma_y, e_t)?;
-    let mesh = box_mesh([l, w, w], [1, 1, 1], false)?;
+    let mesh = box_mesh_order([l, w, w], [1, 1, 1], false)?;
 
     let mut supports = symmetry_supports(&mesh);
     supports.push(SolidSupport {
@@ -329,12 +207,12 @@ fn elastic_load_stays_elastic_and_matches_linear_static_solver() -> TestResult {
         thermal_conductivity_w_mk: 50.0,
     };
     let plastic = J2Plasticity::new(e, nu, 250.0e6, 1.0e9)?;
-    let mesh = box_mesh([0.01, 0.01, 0.02], [1, 1, 2], true)?;
+    let mesh = box_mesh_order([0.01, 0.01, 0.02], [1, 1, 2], true)?;
     let supports = vec![SolidSupport::clamped(nodes_where(&mesh, |p| {
         p[2].abs() < EPS
     }))];
     let tractions = vec![SurfaceTraction {
-        triangles: face_triangles(&mesh, |p| (p[2] - 0.02).abs() < EPS),
+        triangles: face_tris_where(&mesh, |p| (p[2] - 0.02).abs() < EPS),
         traction_pa: [5.0e6, 0.0, 10.0e6],
     }];
 
@@ -438,7 +316,7 @@ fn monotonic_loading_gives_non_decreasing_plastic_strain() -> TestResult {
 
 #[test]
 fn cancellation_is_honoured() -> TestResult {
-    let mesh = box_mesh([BAR_WIDTH_M, BAR_WIDTH_M, BAR_LENGTH_M], [1, 1, 2], false)?;
+    let mesh = box_mesh_order([BAR_WIDTH_M, BAR_WIDTH_M, BAR_LENGTH_M], [1, 1, 2], false)?;
     let material = J2Plasticity::new(BAR_E_PA, 0.3, BAR_YIELD_PA, BAR_H_PA)?;
     let supports = symmetry_supports(&mesh);
     let problem = TetStructuralProblem::new(&mesh, &material, &supports);
@@ -459,7 +337,7 @@ fn cancellation_is_honoured() -> TestResult {
 #[test]
 fn invalid_inputs_are_rejected() -> TestResult {
     let client = cpu();
-    let mesh = box_mesh([BAR_WIDTH_M, BAR_WIDTH_M, BAR_LENGTH_M], [1, 1, 2], false)?;
+    let mesh = box_mesh_order([BAR_WIDTH_M, BAR_WIDTH_M, BAR_LENGTH_M], [1, 1, 2], false)?;
     let material = J2Plasticity::new(BAR_E_PA, 0.3, BAR_YIELD_PA, BAR_H_PA)?;
     let supports = symmetry_supports(&mesh);
     let problem = TetStructuralProblem::new(&mesh, &material, &supports);
