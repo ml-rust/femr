@@ -13,6 +13,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `design`: Detailed RC beams report sagging and hogging moment resistance, link shear resistance, and the strut crushing limit, and state whether the ductility cap or compression bars govern. Use these instead of recomputing beam capacities in your application.
 - `statics`: Tetrahedral static, thermoelastic, and orthotropic solves can pick an automatic linear solver that solves small models directly and falls back for hard ones, or an incomplete Cholesky (IC(0)) preconditioner for large models. Set the config's linear solver to automatic when accuracy matters more than tuning iterations, or pick IC(0) when Jacobi converges slowly.
 - `shells`: Triangular shells now run in static, modal, and P-Delta analysis, with a choice of thin-plate (DKT) or shear-deformable (MITC3) bending. Use DKT for thin plates and MITC3 when transverse shear matters.
 - `solid`: Tetrahedral meshes (4-node and 10-node) can be solved for static stress, natural frequencies, buckling loads, and steady-state temperatures, with mixed materials and cancellable solves. Describe the part as a tetrahedral mesh and call the tetrahedral solvers.

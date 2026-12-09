@@ -10,8 +10,9 @@ pub mod rebar;
 pub mod steel;
 
 pub use concrete::{
-    RcBeamDesignResult, RcBeamInput, RcColumnCheckResult, RcColumnInput, check_rc_column_pm,
-    design_rc_beam,
+    RcBarLayer, RcBeamCapacity, RcBeamCapacityInput, RcBeamDesignResult, RcBeamInput,
+    RcBeamSection, RcColumnCheckResult, RcColumnInput, RcFlexureCapacity, RcFlexureRegime,
+    check_rc_column_pm, design_rc_beam, rc_beam_capacity,
 };
 pub use error::DesignError;
 pub use foundation::{
