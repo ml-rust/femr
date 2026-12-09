@@ -30,6 +30,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `thermal`: Tetrahedral temperature solves now handle surfaces cooled or heated by a surrounding fluid, and report heat flux in each element, heat drawn at fixed temperatures, heat lost to the fluid, and the overall heat balance. Give each such surface its film coefficient and fluid temperature and pass them with the thermal problem.
 - `thermoelastic`: Tetrahedral parts can now be loaded by a temperature field, reporting displacements, thermal strain, mechanical stress, and reactions. Give each element a thermoelastic material with its expansion coefficient and call `solve_tet_thermoelastic` with the nodal temperatures and the stress-free reference temperature.
 
+### Fixed
+
+- `statics`: `F32` static and P-Delta solves of frame and shell models up to 600 degrees of freedom now stay accurate when some members are far stiffer than others. Rerun `F32` results you set aside as inaccurate.
+
 ## [0.5.0] - 2026-12-09
 
 ### Added

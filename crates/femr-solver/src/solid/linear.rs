@@ -16,7 +16,8 @@ use crate::options::check_cancelled;
 use crate::solid::csr::{equilibrate_symmetric, matvec_into, to_dense};
 use crate::sparse::{SPARSE_DOF_THRESHOLD, SparseCsrMatrix};
 use crate::tensor_bridge::{
-    check_all_finite, check_float_dtype, map_numr_err, tensor_from_f64, tensor_to_f64,
+    check_all_finite, check_float_dtype, map_numr_err, solve_dense_equilibrated, tensor_from_f64,
+    tensor_to_f64,
 };
 
 /// Preconditioner for sparse conjugate-gradient solid static solves.
@@ -117,58 +118,16 @@ where
     let device = client.device();
     let mut y = if n <= SPARSE_DOF_THRESHOLD {
         let a_dense = to_dense(&a_hat);
-        let a_t = tensor_from_f64::<R>(&a_dense, &[n, n], dtype, device)?;
-        let b_t = tensor_from_f64::<R>(&b_hat, &[n, 1], dtype, device)?;
-        let a_contig = a_t.contiguous().map_err(map_numr_err)?;
-        let x_t = client
-            .solve(&a_contig, &b_t.contiguous().map_err(map_numr_err)?)
-            .map_err(map_numr_err)?;
-        let mut y_init = tensor_to_f64(&x_t)?;
-
-        if dtype != DType::F64 {
-            let chol_opt = match client.cholesky_decompose(&a_contig) {
-                Ok(chol) => {
-                    let l = chol.l.contiguous().map_err(map_numr_err)?;
-                    let u = l
-                        .t()
-                        .map_err(map_numr_err)?
-                        .contiguous()
-                        .map_err(map_numr_err)?;
-                    Some((l, u))
-                }
-                Err(_) => None,
-            };
-            let mut ay = vec![0.0_f64; n];
-            let mut r_hat = vec![0.0_f64; n];
-            for _ in 0..10 {
-                check_cancelled(cancel)?;
-                let r_norm = residual_into(&a_hat, &b_hat, &y_init, &mut ay, &mut r_hat)?;
-                if !r_norm.is_finite() || r_norm <= 1e-6 * b_norm {
-                    break;
-                }
-                let r_t = tensor_from_f64::<R>(&r_hat, &[n, 1], dtype, device)?;
-                let r_c = r_t.contiguous().map_err(map_numr_err)?;
-                let dy = if let Some((ref l, ref u)) = chol_opt {
-                    let z = client
-                        .solve_triangular_lower(l, &r_c, false)
-                        .map_err(map_numr_err)?;
-                    let dy_t = client
-                        .solve_triangular_upper(u, &z.contiguous().map_err(map_numr_err)?)
-                        .map_err(map_numr_err)?;
-                    tensor_to_f64(&dy_t)?
-                } else {
-                    let dy_t = client.solve(&a_contig, &r_c).map_err(map_numr_err)?;
-                    tensor_to_f64(&dy_t)?
-                };
-                if dy.iter().any(|v| !v.is_finite()) {
-                    break;
-                }
-                for (yi, dyi) in y_init.iter_mut().zip(dy.iter()) {
-                    *yi += *dyi;
-                }
-            }
-        }
-        y_init
+        let mut ay = vec![0.0_f64; n];
+        solve_dense_equilibrated::<R, _>(
+            client,
+            &a_dense,
+            &b_hat,
+            b_norm,
+            dtype,
+            cancel,
+            |y, r_hat| residual_into(&a_hat, &b_hat, y, &mut ay, r_hat),
+        )?
     } else {
         let a_hat_csr = a_hat.to_numr_csr::<R>(dtype, device)?;
         let mut y_pcg = solve_pcg_fallback::<R>(client, &a_hat, &a_hat_csr, &b_hat, dtype, cancel)?;

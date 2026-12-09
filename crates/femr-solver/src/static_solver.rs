@@ -391,6 +391,7 @@ where
         free.len(),
         cons.len(),
         dtype,
+        cancel,
     )?;
     check_cancelled(cancel)?;
 
