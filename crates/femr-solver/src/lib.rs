@@ -73,6 +73,7 @@ pub use solid::{
     solve_tet_static, solve_tet_thermal, solve_tet_thermoelastic, tet_mesh_quality,
     tet_reaction_equilibrium,
 };
+pub use solid::{FcmBoundaryCondition, FcmCellClass, FcmConfig, FcmSolution, solve_fcm_static};
 pub use sparse::{SPARSE_DOF_THRESHOLD, SparseCsrMatrix};
 pub use static_solver::{
     SolverConfig, StaticSolution, reaction_balance_residual, solve_static, solve_static_cpu,

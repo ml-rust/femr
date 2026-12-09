@@ -10,6 +10,7 @@ pub mod assembly;
 pub mod contact;
 pub mod eigen;
 pub mod elasticity;
+pub mod fcm;
 pub mod linear;
 pub mod loads;
 pub mod nonlinear;
@@ -34,6 +35,7 @@ pub use contact::{
 };
 pub use eigen::{TetBucklingSolution, TetModalSolution, solve_tet_buckling, solve_tet_modal};
 pub use elasticity::{TetElasticity, TetOrientations};
+pub use fcm::{FcmBoundaryCondition, FcmCellClass, FcmConfig, FcmSolution, solve_fcm_static};
 pub use linear::SparsePreconditioner;
 pub use loads::{
     build_bearing_nodal_loads, build_centrifugal_nodal_loads, build_torque_nodal_loads,
