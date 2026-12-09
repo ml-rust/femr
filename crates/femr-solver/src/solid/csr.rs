@@ -23,6 +23,8 @@ impl TripletCsrBuilder {
         }
     }
 
+    /// Queues `val` at `(row, col)`; `row < n_rows` and `col < n_cols` are the caller's
+    /// responsibility (zero values are skipped).
     #[inline]
     pub(crate) fn add(&mut self, row: usize, col: usize, val: f64) {
         if val != 0.0 {
@@ -66,6 +68,28 @@ impl TripletCsrBuilder {
             row_ptrs,
             col_indices,
             values,
+        }
+    }
+}
+
+/// Accumulates the symmetric rank-1 term `alpha * g g^T` of a sparse vector `g` given as
+/// `(dof, coefficient)` pairs into `builder`.
+///
+/// Zero `alpha` and zero coefficients add nothing. Every `dof` must be `< builder` dimension.
+/// Merge the built penalty matrix into a base matrix with [`SparseCsrMatrix::add`].
+pub(crate) fn add_rank1(builder: &mut TripletCsrBuilder, coeffs: &[(usize, f64)], alpha: f64) {
+    if alpha == 0.0 {
+        return;
+    }
+    for &(r, cr) in coeffs {
+        if cr == 0.0 {
+            continue;
+        }
+        let scaled_row = alpha * cr;
+        for &(c, cc) in coeffs {
+            if cc != 0.0 {
+                builder.add(r, c, scaled_row * cc);
+            }
         }
     }
 }
@@ -215,7 +239,7 @@ pub(crate) fn equilibrate_symmetric(
 mod tests {
     use femr_core::FemrError;
 
-    use super::{TripletCsrBuilder, equilibrate_symmetric, matvec_into, to_dense};
+    use super::{TripletCsrBuilder, add_rank1, equilibrate_symmetric, matvec_into, to_dense};
 
     #[test]
     fn triplet_builder_sums_duplicates_and_keeps_zero_diagonal() -> Result<(), FemrError> {
@@ -234,6 +258,24 @@ mod tests {
         let (eq, d) = equilibrate_symmetric(&a)?;
         assert_eq!(eq.values, vec![1.0, 1.0]);
         assert_eq!(d, vec![0.5, 0.5]);
+        Ok(())
+    }
+
+    #[test]
+    fn rank1_update_merges_into_base_matrix() -> Result<(), FemrError> {
+        let mut base = TripletCsrBuilder::new(3, 3);
+        base.add(0, 0, 1.0);
+        base.add(1, 1, 1.0);
+        base.add(2, 2, 1.0);
+        let base = base.build();
+        let mut penalty = TripletCsrBuilder::new(3, 3);
+        add_rank1(&mut penalty, &[(0, 1.0), (2, -2.0), (1, 0.0)], 3.0);
+        add_rank1(&mut penalty, &[(1, 1.0)], 0.0);
+        let merged = base.add(&penalty.build())?;
+        assert_eq!(
+            to_dense(&merged),
+            vec![4.0, 0.0, -6.0, 0.0, 1.0, 0.0, -6.0, 0.0, 13.0]
+        );
         Ok(())
     }
 }

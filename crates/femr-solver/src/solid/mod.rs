@@ -1,11 +1,12 @@
 //! Tetrahedral (`Tet4`/`Tet10`) continuum solid analysis: CSR assembly, linear static,
 //! natural-frequency modal, linearized buckling, steady-state thermal, nonlinear static
-//! Newton-Raphson, and J2 elastoplastic static solvers on `numr`.
+//! Newton-Raphson, J2 elastoplastic static, and contact solvers on `numr`.
 
 mod csr;
 pub(crate) mod vec3;
 
 pub mod assembly;
+pub mod contact;
 pub mod eigen;
 pub mod linear;
 pub mod loads;
@@ -20,6 +21,11 @@ pub use assembly::{
     assemble_tet_conductance_csr, assemble_tet_geometric_stiffness_csr,
     assemble_tet_heat_flux_vector, assemble_tet_load_vector, assemble_tet_mass_csr,
     assemble_tet_stiffness_csr,
+};
+pub use contact::{
+    ContactIterationRecord, ContactPair, ContactPairResult, ContactState, PairContactConfig,
+    PairContactSolution, PlaneContactConfig, PlaneContactProblem, PlaneContactSolution,
+    RigidContactPlane, solve_tet_pair_contact, solve_tet_plane_contact,
 };
 pub use eigen::{TetBucklingSolution, TetModalSolution, solve_tet_buckling, solve_tet_modal};
 pub use linear::SparsePreconditioner;
