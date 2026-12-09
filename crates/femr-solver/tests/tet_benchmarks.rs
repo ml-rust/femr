@@ -329,6 +329,7 @@ fn preconditioners_agree_and_cancellation_is_honoured() -> TestResult {
 
     for preconditioner in [
         SparsePreconditioner::Jacobi,
+        SparsePreconditioner::Ic0,
         SparsePreconditioner::Chebyshev,
         SparsePreconditioner::Amg,
     ] {

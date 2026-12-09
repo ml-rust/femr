@@ -26,6 +26,8 @@ pub enum SparsePreconditioner {
     /// Diagonal Jacobi inverse scaling (`M^-1 = diag(A)^-1`).
     #[default]
     Jacobi,
+    /// Incomplete Cholesky factorization with zero fill-in (`IC(0)`).
+    Ic0,
     /// Polynomial Chebyshev preconditioner using Gershgorin spectral bounds.
     Chebyshev,
     /// Algebraic multigrid (AMG) preconditioner.
@@ -36,6 +38,7 @@ impl SparsePreconditioner {
     pub(crate) const fn to_numr(self) -> PreconditionerType {
         match self {
             Self::Jacobi => PreconditionerType::Jacobi,
+            Self::Ic0 => PreconditionerType::Ic0,
             Self::Chebyshev => PreconditionerType::Chebyshev,
             Self::Amg => PreconditionerType::Amg,
         }
