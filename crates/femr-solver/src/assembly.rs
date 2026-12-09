@@ -5,12 +5,13 @@ use std::collections::BTreeMap;
 
 use femr_core::{
     BeamSection, ElementId, ElementKind, FemrError, LoadCase, Material, MaterialId, NodeId,
-    SectionId, SectionKind, ShellSection, StructuralModel, TriShellFormulation,
+    SectionId, SectionKind, ShellPressureLoad, ShellSection, StructuralModel, TriShellFormulation,
 };
 use femr_elements::{
     beam_end_forces_local, beam_equivalent_nodal_load_global, beam_equivalent_nodal_load_local,
     beam_global_geometric_stiffness, beam_global_mass, beam_global_stiffness, beam_local_frame,
-    beam_lumped_mass_local, hex8_consistent_mass, hex8_stiffness, shell4_global_mass,
+    beam_lumped_mass_local, dkt_shell_uniform_pressure_load_global, hex8_consistent_mass,
+    hex8_stiffness, mitc4_uniform_pressure_load_global, shell4_global_mass,
     shell4_global_stiffness, tri_shell_global_mass, tri_shell_global_stiffness,
 };
 use numr::dtype::DType;
@@ -886,7 +887,12 @@ pub fn assemble_mass_csr_numr<R: Runtime<DType = DType>>(
 }
 
 /// Assembles the consistent global nodal load vector `F` (`n_dof`) from `load_case`
-/// (nodal loads, beam distributed loads, and gravitational self-weight).
+/// (nodal loads, beam distributed loads, shell surface pressures, and gravitational self-weight).
+///
+/// A `Shell3` pressure is lumped as `p * A / 3` per corner along `e3` for both bending
+/// formulations ([`dkt_shell_uniform_pressure_load_global`]). A `Shell4` pressure uses the
+/// consistent `2x2` Gauss load of [`mitc4_uniform_pressure_load_global`]. Neither adds nodal
+/// moments.
 pub fn assemble_load_vector(
     model: &StructuralModel,
     dof_map: &GlobalDofMap,
@@ -934,6 +940,10 @@ pub fn assemble_load_vector(
         }
     }
 
+    for shell_load in &load_case.shell_pressure_loads {
+        add_shell_pressure_load(model, dof_map, shell_load, &mut f_global)?;
+    }
+
     if let Some([gx, gy, gz]) = load_case.gravity_m_s2 {
         for g in [gx, gy, gz] {
             if !g.is_finite() {
@@ -972,6 +982,49 @@ pub fn assemble_load_vector(
     }
 
     Ok(f_global)
+}
+
+/// Scatters the equivalent nodal forces of one uniform shell pressure into `f_global`.
+fn add_shell_pressure_load(
+    model: &StructuralModel,
+    dof_map: &GlobalDofMap,
+    load: &ShellPressureLoad,
+    f_global: &mut [f64],
+) -> Result<(), FemrError> {
+    let elem = model
+        .elements
+        .get(&load.element)
+        .ok_or(FemrError::ElementNotFound(load.element))?;
+    match elem.kind {
+        ElementKind::Shell3 { nodes, .. } => {
+            let coords = shell3_coords(model, nodes)?;
+            let f_el = dkt_shell_uniform_pressure_load_global(coords, load.pressure_pa)?;
+            let dofs = shell3_dof_indices(dof_map, nodes)?;
+            for (&dof, &val) in dofs.iter().zip(f_el.iter()) {
+                f_global[dof] += val;
+            }
+        }
+        ElementKind::Shell4 { nodes, .. } => {
+            let coords = [
+                node_coords(model, nodes[0])?,
+                node_coords(model, nodes[1])?,
+                node_coords(model, nodes[2])?,
+                node_coords(model, nodes[3])?,
+            ];
+            let f_el = mitc4_uniform_pressure_load_global(coords, load.pressure_pa)?;
+            let dofs = shell4_dof_indices(dof_map, nodes)?;
+            for (&dof, &val) in dofs.iter().zip(f_el.iter()) {
+                f_global[dof] += val;
+            }
+        }
+        ElementKind::Beam2 { .. } | ElementKind::Hex8 { .. } => {
+            return Err(FemrError::InvalidParameter(format!(
+                "shell pressure load targets non-shell element {}",
+                load.element
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Validates `model`, constructs the deterministic [`GlobalDofMap`], and assembles `K`, `M`, and `F`.

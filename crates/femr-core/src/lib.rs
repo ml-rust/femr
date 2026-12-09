@@ -14,7 +14,7 @@ pub use ids::{ElementId, LoadCaseId, MaterialId, NodeId, SectionId};
 pub use material::{Material, MaterialKind};
 pub use model::{
     BeamDistributedLoad, DofMap, DofMask, Element, ElementKind, LoadCase, LoadCombination,
-    NodalLoad, Node, StructuralModel, TriShellFormulation,
+    NodalLoad, Node, ShellPressureLoad, StructuralModel, TriShellFormulation,
 };
 pub use oracle::InsideOracle;
 pub use section::{BeamSection, Section, SectionKind, ShellSection};

@@ -9,13 +9,13 @@ use std::f64::consts::PI;
 
 use femr_core::{
     BeamSection, DofMask, Element, ElementId, ElementKind, FemrError, LoadCase, LoadCaseId,
-    Material, MaterialId, NodalLoad, Node, NodeId, Section, SectionId, StructuralModel,
-    TriShellFormulation,
+    Material, MaterialId, NodalLoad, Node, NodeId, Section, SectionId, ShellPressureLoad,
+    StructuralModel, TriShellFormulation,
 };
 use femr_elements::dkt_shell_uniform_pressure_load_global;
 use femr_solver::{
-    CpuDevice, CpuRuntime, ModalConfig, PDeltaConfig, Runtime, SolverConfig, solve_modal_analysis,
-    solve_pdelta, solve_static,
+    CpuDevice, CpuRuntime, GlobalDofMap, ModalConfig, PDeltaConfig, Runtime, SolverConfig,
+    StaticSolution, assemble_load_vector, solve_modal_analysis, solve_pdelta, solve_static,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -172,6 +172,83 @@ fn dkt_simply_supported_square_plate_matches_navier() -> TestResult {
         rel_err < 0.02,
         "DKT Navier plate rel_err={rel_err:.4e} (got {w_fem:.6e}, exact {w_exact:.6e})"
     );
+    Ok(())
+}
+
+/// Asserts that two static solutions carry bit-identical displacements and reactions.
+fn assert_bitwise_equal_solutions(lhs: &StaticSolution, rhs: &StaticSolution) {
+    assert_eq!(lhs.displacements.len(), rhs.displacements.len());
+    for ((node_l, u_l), (node_r, u_r)) in lhs.displacements.iter().zip(&rhs.displacements) {
+        assert_eq!(node_l, node_r);
+        assert_eq!(
+            u_l.map(f64::to_bits),
+            u_r.map(f64::to_bits),
+            "node {node_l}"
+        );
+    }
+    for ((node_l, r_l), (node_r, r_r)) in lhs.reactions.iter().zip(&rhs.reactions) {
+        assert_eq!(node_l, node_r);
+        assert_eq!(
+            r_l.map(f64::to_bits),
+            r_r.map(f64::to_bits),
+            "node {node_l}"
+        );
+    }
+}
+
+/// A simply supported DKT plate under load-case shell pressures assembles, solves, and runs
+/// P-Delta bit for bit like the same pressure applied as summed nodal forces from
+/// `dkt_shell_uniform_pressure_load_global`. The `6 x 6` mesh stays on the dense direct path.
+#[test]
+fn dkt_plate_shell_pressure_load_case_matches_manual_nodal_forces_bitwise() -> TestResult {
+    let (a, t, q, n) = (0.1, 1.0e-3, 1.0e4, 6_usize);
+    let mut model = StructuralModel::new();
+    model.add_material(Material::steel_s355(STEEL))?;
+    model.add_section(Section::shell(SHELL_SECTION, "Plate1mm", t)?)?;
+    let edge = DofMask {
+        ux: true,
+        uy: true,
+        uz: true,
+        rx: false,
+        ry: false,
+        rz: true,
+    };
+    let tris = add_tri_plate(&mut model, n, a, 0.0, edge, TriShellFormulation::Dkt)?;
+
+    let mut manual = LoadCase::new(LoadCaseId(1), "ManualNodal");
+    manual.nodal_loads = pressure_nodal_loads(&model, &tris, q)?;
+    let mut pressure = LoadCase::new(LoadCaseId(2), "ShellPressure");
+    pressure.shell_pressure_loads = (1..=tris.len())
+        .map(|k| ShellPressureLoad {
+            element: ElementId(k as u32),
+            pressure_pa: q,
+        })
+        .collect();
+    model.add_load_case(manual.clone())?;
+    model.add_load_case(pressure.clone())?;
+    model.validate()?;
+
+    let dof_map = GlobalDofMap::from_model(&model)?;
+    let f_manual = assemble_load_vector(&model, &dof_map, &manual)?;
+    let f_pressure = assemble_load_vector(&model, &dof_map, &pressure)?;
+    assert_eq!(
+        f_manual.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        f_pressure.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+    let total_fz: f64 = f_pressure.iter().skip(2).step_by(6).sum();
+    assert!((total_fz - q * a * a).abs() < 1e-12 * q * a * a);
+
+    let client = CpuRuntime::default_client(&CpuDevice::new());
+    let config = SolverConfig::default();
+    let sol_manual = solve_static::<CpuRuntime>(&client, &model, &manual, &config)?;
+    let sol_pressure = solve_static::<CpuRuntime>(&client, &model, &pressure, &config)?;
+    assert_bitwise_equal_solutions(&sol_manual, &sol_pressure);
+    assert!(sol_pressure.displacement(plate_node(n / 2, n / 2, n))?[2] > 0.0);
+
+    let pd_config = PDeltaConfig::default();
+    let pd_manual = solve_pdelta::<CpuRuntime>(&client, &model, &manual, &pd_config)?;
+    let pd_pressure = solve_pdelta::<CpuRuntime>(&client, &model, &pressure, &pd_config)?;
+    assert_bitwise_equal_solutions(&pd_manual.static_solution, &pd_pressure.static_solution);
     Ok(())
 }
 

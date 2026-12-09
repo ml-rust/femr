@@ -283,6 +283,27 @@ pub struct BeamDistributedLoad {
     pub local_force_n_per_m: [f64; 3],
 }
 
+/// Uniform surface pressure on a [`ElementKind::Shell3`] or [`ElementKind::Shell4`] element.
+///
+/// Positive `pressure_pa` acts along the element normal `e3`, negative against it:
+/// - `Shell3`: `e3 = normalize((p1 - p0) x (p2 - p0))` for corners `[p0, p1, p2]`;
+/// - `Shell4`: `e3 = normalize((p2 - p0) x (p3 - p1))`, the cross product of the diagonals.
+///
+/// For corners ordered counter-clockwise seen from `+z`, `e3 = +z`, so a downward pressure on
+/// such a horizontal slab is negative.
+///
+/// The solver turns a `Shell3` pressure into `p * A / 3` per corner for both bending
+/// formulations and a `Shell4` pressure into its consistent `2x2` Gauss nodal forces, with no
+/// nodal moments. The direction is fixed by the undeformed geometry; it does not follow the
+/// deformed shape in P-Delta analysis.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ShellPressureLoad {
+    /// Target shell element identifier.
+    pub element: ElementId,
+    /// Uniform pressure in `Pa` (`N/m^2`), positive along the element normal `e3`.
+    pub pressure_pa: f64,
+}
+
 /// Independent structural load case.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LoadCase {
@@ -294,6 +315,9 @@ pub struct LoadCase {
     pub nodal_loads: Vec<NodalLoad>,
     /// Uniformly distributed local beam loads.
     pub beam_loads: Vec<BeamDistributedLoad>,
+    /// Uniform shell surface pressures. Defaults to empty when absent from JSON.
+    #[serde(default)]
+    pub shell_pressure_loads: Vec<ShellPressureLoad>,
     /// Optional uniform gravitational acceleration vector `[gx, gy, gz]` in `m/s^2`.
     pub gravity_m_s2: Option<[f64; 3]>,
 }
@@ -307,6 +331,7 @@ impl LoadCase {
             name: name.into(),
             nodal_loads: Vec::new(),
             beam_loads: Vec::new(),
+            shell_pressure_loads: Vec::new(),
             gravity_m_s2: None,
         }
     }
@@ -703,6 +728,22 @@ impl StructuralModel {
             for q in beam_load.local_force_n_per_m {
                 check_finite(q, "beam distributed load")?;
             }
+        }
+        for shell_load in &load_case.shell_pressure_loads {
+            let elem = self
+                .elements
+                .get(&shell_load.element)
+                .ok_or(FemrError::ElementNotFound(shell_load.element))?;
+            if !matches!(
+                elem.kind,
+                ElementKind::Shell3 { .. } | ElementKind::Shell4 { .. }
+            ) {
+                return Err(FemrError::InvalidParameter(format!(
+                    "shell pressure load in load case {} targets non-shell element {}",
+                    load_case.id, shell_load.element
+                )));
+            }
+            check_finite(shell_load.pressure_pa, "shell pressure")?;
         }
         if let Some(gravity) = load_case.gravity_m_s2 {
             for g in gravity {
