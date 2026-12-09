@@ -196,7 +196,7 @@ where
             };
             final_res = free_residual_into(&f_target, &f_int, &free, &mut rhs_f);
             if !final_res.is_finite() {
-                return Err(FemrError::InvalidParameter(format!(
+                return Err(FemrError::SolverFailure(format!(
                     "non-finite Newton-Raphson residual at load factor {lambda}"
                 )));
             }

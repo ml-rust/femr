@@ -370,7 +370,7 @@ fn solve_displacement_step(
         let du_q = ldlt.solve(f_ref_free)?;
         let denom = du_q[control_free_idx];
         if !denom.is_finite() || denom.abs() <= 1e-30 {
-            return Err(FemrError::InvalidParameter(
+            return Err(FemrError::SolverFailure(
                 "singular tangent displacement sensitivity at control DOF".to_string(),
             ));
         }
@@ -418,7 +418,7 @@ fn solve_displacement_step(
         });
     }
 
-    Err(FemrError::InvalidParameter(format!(
+    Err(FemrError::SolverFailure(format!(
         "pushover Newton-Raphson failed to converge in {max_newton_iters} iterations (residual {res_norm:.3e} N > tol {force_tol_n:.3e} N)"
     )))
 }

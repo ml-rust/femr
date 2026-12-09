@@ -221,7 +221,7 @@ where
         axial_forces = extract_beam_axial_forces(&sol.beam_end_forces);
     }
 
-    Err(FemrError::InvalidParameter(format!(
+    Err(FemrError::SolverFailure(format!(
         "P-Delta analysis failed to converge in {max_iterations} iterations (relative change {last_change:.3e} >= tol {displacement_tol:.3e})"
     )))
 }

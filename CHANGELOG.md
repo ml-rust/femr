@@ -7,6 +7,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- `errors`: Solves that fail at run time, such as non-convergence, a backend error, or no positive eigenvalues, now return `FemrError::SolverFailure` instead of `InvalidParameter`. Match the new variant where you handled these as `InvalidParameter`; exhaustive matches on `FemrError` also need a wildcard arm now.
+
 ### Added
 
 - `shells`: Triangular shells now run in static, modal, and P-Delta analysis, with a choice of thin-plate (DKT) or shear-deformable (MITC3) bending. Use DKT for thin plates and MITC3 when transverse shear matters.

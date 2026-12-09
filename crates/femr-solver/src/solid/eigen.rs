@@ -216,7 +216,7 @@ where
         })
         .collect();
     if pairs.is_empty() {
-        return Err(FemrError::InvalidParameter(
+        return Err(FemrError::SolverFailure(
             "modal analysis found no positive eigenvalues".to_string(),
         ));
     }
@@ -323,7 +323,7 @@ where
     };
 
     if factors.is_empty() {
-        return Err(FemrError::InvalidParameter(
+        return Err(FemrError::SolverFailure(
             "no positive compressive buckling load factors found under applied loads".to_string(),
         ));
     }

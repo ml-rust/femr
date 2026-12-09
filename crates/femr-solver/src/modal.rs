@@ -514,7 +514,7 @@ fn select_positive_modes(
         .collect();
 
     if positive_pairs.is_empty() {
-        return Err(FemrError::InvalidParameter(
+        return Err(FemrError::SolverFailure(
             "modal analysis found no positive eigenvalues; verify structural supports".to_string(),
         ));
     }
@@ -536,7 +536,7 @@ fn build_mode_shape(
     zeros_c: &[f64],
 ) -> Result<ModeShape, FemrError> {
     if !(gen_mass.is_finite() && gen_mass > 0.0) {
-        return Err(FemrError::InvalidParameter(format!(
+        return Err(FemrError::SolverFailure(format!(
             "mode {mode_index} has non-positive generalized mass ({gen_mass})"
         )));
     }

@@ -297,7 +297,7 @@ where
             .map_err(map_numr_err)?;
         tensor_to_f64(&x_t)
     } else {
-        Err(FemrError::InvalidParameter(format!(
+        Err(FemrError::SolverFailure(format!(
             "CSR PCG failed to converge within {max_iter} iterations (rel_res={:.3e})",
             (best_res_sq / b_sq.max(1e-30)).sqrt()
         )))
@@ -409,7 +409,7 @@ where
         tolerance.max(1e-4) * 10.0
     };
     if !res.converged && (!rel_res.is_finite() || rel_res > check_tol) {
-        return Err(FemrError::InvalidParameter(format!(
+        return Err(FemrError::SolverFailure(format!(
             "preconditioned CG ({preconditioner:?}) failed to converge in {max_iterations} iterations (rel_res={rel_res:.3e}, tol={tolerance:.3e})"
         )));
     }

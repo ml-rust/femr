@@ -430,7 +430,7 @@ fn integrate_gauss_point(
     }
     let update = model
         .update(committed, &strain_increment)
-        .map_err(|err| FemrError::InvalidParameter(format!("J2 return mapping failed: {err}")))?;
+        .map_err(|err| FemrError::SolverFailure(format!("J2 return mapping failed: {err}")))?;
 
     tet_accumulate_bt_d_b_upper(b, &update.tangent_pa, dv, &mut scratch.ke[..edof * edof])?;
     for (c, fe) in scratch.fe[..edof].iter_mut().enumerate() {
@@ -512,6 +512,7 @@ fn at_element(err: FemrError, ei: usize) -> FemrError {
         FemrError::InvalidParameter(msg) => {
             FemrError::InvalidParameter(format!("element {ei}: {msg}"))
         }
+        FemrError::SolverFailure(msg) => FemrError::SolverFailure(format!("element {ei}: {msg}")),
         other => other,
     }
 }

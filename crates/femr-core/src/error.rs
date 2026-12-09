@@ -6,6 +6,7 @@ use crate::ids::{ElementId, LoadCaseId, MaterialId, NodeId, SectionId};
 
 /// Errors returned while constructing, validating, or serializing a structural model.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum FemrError {
     /// A physical, material, section, load, or model parameter is invalid or non-finite.
     #[error("invalid parameter: {0}")]
@@ -34,6 +35,10 @@ pub enum FemrError {
     /// JSON serialization or deserialization failed.
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
+    /// A solve failed at run time on a valid model: an iterative solver did not converge, a
+    /// numerical backend reported an error, or an eigen or Newton solve produced no usable result.
+    #[error("solver failure: {0}")]
+    SolverFailure(String),
     /// Analysis or solver execution was cancelled via a cancellation flag.
     #[error("operation cancelled")]
     Cancelled,
@@ -82,6 +87,7 @@ mod tests {
             FemrError::LoadCaseNotFound(LoadCaseId(5)),
             FemrError::DuplicateId("node 1".to_string()),
             FemrError::DegenerateGeometry("zero length".to_string()),
+            FemrError::SolverFailure("CG did not converge".to_string()),
             FemrError::Cancelled,
         ];
         for err in &errs {

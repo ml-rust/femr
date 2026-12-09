@@ -14,7 +14,7 @@ use crate::options::check_cancelled;
 use crate::sparse::SparseCsrMatrix;
 
 pub(crate) fn map_numr_err(err: numr::error::Error) -> FemrError {
-    FemrError::InvalidParameter(format!("numr error: {err}"))
+    FemrError::SolverFailure(format!("numr error: {err}"))
 }
 
 pub(crate) fn check_float_dtype<R: Runtime<DType = DType>>(dtype: DType) -> Result<(), FemrError> {
@@ -212,7 +212,7 @@ where
     check_cancelled(cancel)?;
 
     if !cg_res.converged {
-        return Err(FemrError::InvalidParameter(format!(
+        return Err(FemrError::SolverFailure(format!(
             "sparse CG solver failed to converge in {} iterations (residual_norm = {:.3e})",
             cg_res.iterations, cg_res.residual_norm
         )));
