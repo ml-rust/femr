@@ -67,20 +67,7 @@ pub fn hex8_stiffness(
         for &eta in &gp {
             for &zeta in &gp {
                 let (det_j, _, grad) = hex8_shape_derivatives(&coords, [xi, eta, zeta], vol_scale)?;
-                let mut b = [[0.0_f64; 24]; 6];
-                for (a, &[dx, dy, dz]) in grad.iter().enumerate() {
-                    let c = 3 * a;
-                    b[0][c] = dx;
-                    b[1][c + 1] = dy;
-                    b[2][c + 2] = dz;
-                    b[3][c] = dy;
-                    b[3][c + 1] = dx;
-                    b[4][c + 1] = dz;
-                    b[4][c + 2] = dy;
-                    b[5][c] = dz;
-                    b[5][c + 2] = dx;
-                }
-
+                let b = hex8_b_matrix(&grad);
                 let db = mul_6x24(&d, &b);
                 for i in 0..24 {
                     for j in i..24 {
@@ -260,32 +247,14 @@ fn hex8_shape_derivatives(
     nat: [f64; 3],
     vol_scale: f64,
 ) -> Result<Hex8ShapeDerivatives, FemrError> {
-    let [xi, eta, zeta] = nat;
-    let mut n = [0.0_f64; 8];
-    let mut dn_nat = [[0.0_f64; 3]; 8];
+    let (n, dn_nat) = hex8_shape_ref(nat);
     let mut j = [[0.0_f64; 3]; 3];
-
-    for (a, &(na, nb, nc)) in NAT_HEX.iter().enumerate() {
-        let px = 1.0 + na * xi;
-        let py = 1.0 + nb * eta;
-        let pz = 1.0 + nc * zeta;
-
-        n[a] = 0.125 * px * py * pz;
-        let dxi = 0.125 * na * py * pz;
-        let deta = 0.125 * nb * px * pz;
-        let dzeta = 0.125 * nc * px * py;
-        dn_nat[a] = [dxi, deta, dzeta];
-
-        let pt = coords[a];
-        j[0][0] += dxi * pt[0];
-        j[0][1] += dxi * pt[1];
-        j[0][2] += dxi * pt[2];
-        j[1][0] += deta * pt[0];
-        j[1][1] += deta * pt[1];
-        j[1][2] += deta * pt[2];
-        j[2][0] += dzeta * pt[0];
-        j[2][1] += dzeta * pt[1];
-        j[2][2] += dzeta * pt[2];
+    for (d_nat, pt) in dn_nat.iter().zip(coords.iter()) {
+        for (j_row, &d) in j.iter_mut().zip(d_nat.iter()) {
+            j_row[0] += d * pt[0];
+            j_row[1] += d * pt[1];
+            j_row[2] += d * pt[2];
+        }
     }
 
     let det = det3(&j);
@@ -304,6 +273,180 @@ fn hex8_shape_derivatives(
     }
 
     Ok((det, n, grad))
+}
+
+/// Evaluates the trilinear `Hex8` shape functions `N_a` and their natural-coordinate
+/// derivatives `[dN_a/dr, dN_a/ds, dN_a/dt]` at `rst = [r, s, t]`.
+///
+/// Node `a` sits at the reference corner `(r_a, s_a, t_a)` in the order
+/// `(-,-,-), (+,-,-), (+,+,-), (-,+,-), (-,-,+), (+,-,+), (+,+,+), (-,+,+)`, so
+/// `N_a = (1 + r_a r)(1 + s_a s)(1 + t_a t) / 8`. Coordinates outside `[-1, 1]^3` extrapolate.
+#[must_use]
+pub fn hex8_shape_ref(rst: [f64; 3]) -> ([f64; 8], [[f64; 3]; 8]) {
+    let [r, s, t] = rst;
+    let mut n = [0.0_f64; 8];
+    let mut dn = [[0.0_f64; 3]; 8];
+    for (a, &(ri, si, ti)) in NAT_HEX.iter().enumerate() {
+        let fr = 1.0 + ri * r;
+        let fs = 1.0 + si * s;
+        let ft = 1.0 + ti * t;
+        n[a] = 0.125 * fr * fs * ft;
+        dn[a][0] = 0.125 * ri * fs * ft;
+        dn[a][1] = 0.125 * fr * si * ft;
+        dn[a][2] = 0.125 * fr * fs * ti;
+    }
+    (n, dn)
+}
+
+/// Integrates the `24x24` stiffness of an axis-aligned box `Hex8` cell over the natural-coordinate
+/// sub-box `r x s x t` (each a `[lo, hi]` interval inside `[-1, 1]`) with `2x2x2` Gauss-Legendre
+/// quadrature mapped onto the sub-box.
+///
+/// The cell has edge lengths `dims_m = [dx, dy, dz]` in m, so its Jacobian is
+/// `diag(dx/2, dy/2, dz/2)`. `d` is the `6x6` constitutive matrix in Pa with Voigt strain order
+/// `[eps_xx, eps_yy, eps_zz, gamma_xy, gamma_yz, gamma_zx]`. The integrand is quadratic in each
+/// natural coordinate, so the rule is exact per sub-box and sub-boxes that tile `[-1, 1]^3` sum
+/// to [`hex8_stiffness`] of the same box. The finite cell method uses this to integrate cut cells
+/// piece by piece. Node and DOF order match [`hex8_stiffness`].
+///
+/// Pure arithmetic with no validation: pass finite, positive `dims_m`, a finite `d`, and finite
+/// bounds; other inputs propagate non-finite values into the result.
+#[must_use]
+pub fn hex8_box_stiffness_subdomain(
+    dims_m: [f64; 3],
+    d: &[[f64; 6]; 6],
+    r: [f64; 2],
+    s: [f64; 2],
+    t: [f64; 2],
+) -> [[f64; 24]; 24] {
+    let g = 1.0 / 3.0_f64.sqrt();
+    let gp2 = [-g, g];
+
+    let hr = 0.5 * (r[1] - r[0]);
+    let cr = 0.5 * (r[0] + r[1]);
+    let hs = 0.5 * (s[1] - s[0]);
+    let cs = 0.5 * (s[0] + s[1]);
+    let ht = 0.5 * (t[1] - t[0]);
+    let ct = 0.5 * (t[0] + t[1]);
+
+    let [dx, dy, dz] = dims_m;
+    let inv_rx = 2.0 / dx;
+    let inv_sy = 2.0 / dy;
+    let inv_tz = 2.0 / dz;
+    let det_j_cell = 0.125 * dx * dy * dz;
+    let sub_vol_factor = hr * hs * ht * det_j_cell;
+
+    let mut ke = [[0.0_f64; 24]; 24];
+    for &gr in &gp2 {
+        let rr = cr + hr * gr;
+        for &gs in &gp2 {
+            let ss = cs + hs * gs;
+            for &gt in &gp2 {
+                let tt = ct + ht * gt;
+                let (_, dn) = hex8_shape_ref([rr, ss, tt]);
+                let grads = box_grads(&dn, [inv_rx, inv_sy, inv_tz]);
+                let b = hex8_b_matrix(&grads);
+                add_bt_d_b_scaled_upper(&b, d, sub_vol_factor, &mut ke);
+            }
+        }
+    }
+    symmetrize_from_upper(&mut ke);
+    ke
+}
+
+/// Evaluates the Cauchy stress `[sxx, syy, szz, sxy, syz, szx]` in Pa at natural coordinates
+/// `rst` of an axis-aligned box `Hex8` cell with edge lengths `dims_m` in m, constitutive matrix
+/// `d` in Pa, and element displacements `u_elem` (`[ux, uy, uz]` per node in m, node order of
+/// [`hex8_shape_ref`]).
+///
+/// Computes `sigma = D B(rst) u_elem` with the box Jacobian `diag(dx/2, dy/2, dz/2)`. Pure
+/// arithmetic with no validation: pass finite, positive `dims_m`.
+#[must_use]
+pub fn hex8_box_stress_at(
+    dims_m: [f64; 3],
+    d: &[[f64; 6]; 6],
+    u_elem: &[f64; 24],
+    rst: [f64; 3],
+) -> [f64; 6] {
+    let [dx, dy, dz] = dims_m;
+    let (_, dn) = hex8_shape_ref(rst);
+    let grads = box_grads(&dn, [2.0 / dx, 2.0 / dy, 2.0 / dz]);
+    let b = hex8_b_matrix(&grads);
+
+    let mut eps = [0.0_f64; 6];
+    for (eps_slot, b_row) in eps.iter_mut().zip(b.iter()) {
+        let mut sum = 0.0_f64;
+        for (&b_val, &u_val) in b_row.iter().zip(u_elem.iter()) {
+            sum += b_val * u_val;
+        }
+        *eps_slot = sum;
+    }
+    let mut sig = [0.0_f64; 6];
+    for (sig_slot, d_row) in sig.iter_mut().zip(d.iter()) {
+        let mut sum = 0.0_f64;
+        for (&d_val, &e_val) in d_row.iter().zip(eps.iter()) {
+            sum += d_val * e_val;
+        }
+        *sig_slot = sum;
+    }
+    sig
+}
+
+fn box_grads(dn: &[[f64; 3]; 8], inv: [f64; 3]) -> [[f64; 3]; 8] {
+    let mut grads = [[0.0_f64; 3]; 8];
+    for (g_slot, dn_a) in grads.iter_mut().zip(dn.iter()) {
+        *g_slot = [dn_a[0] * inv[0], dn_a[1] * inv[1], dn_a[2] * inv[2]];
+    }
+    grads
+}
+
+fn hex8_b_matrix(grads: &[[f64; 3]; 8]) -> [[f64; 24]; 6] {
+    let mut b = [[0.0_f64; 24]; 6];
+    for (a, &[gx, gy, gz]) in grads.iter().enumerate() {
+        let c = 3 * a;
+        b[0][c] = gx;
+        b[1][c + 1] = gy;
+        b[2][c + 2] = gz;
+        b[3][c] = gy;
+        b[3][c + 1] = gx;
+        b[4][c + 1] = gz;
+        b[4][c + 2] = gy;
+        b[5][c] = gz;
+        b[5][c + 2] = gx;
+    }
+    b
+}
+
+/// Accumulates the upper triangle of `B^T (dv D) B` into `ke`, scaling `D` by `dv` first.
+fn add_bt_d_b_scaled_upper(
+    b: &[[f64; 24]; 6],
+    d: &[[f64; 6]; 6],
+    dv: f64,
+    ke: &mut [[f64; 24]; 24],
+) {
+    let mut db = [[0.0_f64; 24]; 6];
+    for (db_row, d_row) in db.iter_mut().zip(d.iter()) {
+        for (b_row, &d_rm) in b.iter().zip(d_row.iter()) {
+            let drm = d_rm * dv;
+            if drm == 0.0 {
+                continue;
+            }
+            for (slot, &b_val) in db_row.iter_mut().zip(b_row.iter()) {
+                *slot += drm * b_val;
+            }
+        }
+    }
+    for (i, ke_row) in ke.iter_mut().enumerate() {
+        for (b_row, db_row) in b.iter().zip(db.iter()) {
+            let b_mi = b_row[i];
+            if b_mi == 0.0 {
+                continue;
+            }
+            for (slot, &db_val) in ke_row.iter_mut().zip(db_row.iter()).skip(i) {
+                *slot += b_mi * db_val;
+            }
+        }
+    }
 }
 
 fn mul_6x24(d: &[[f64; 6]; 6], b: &[[f64; 24]; 6]) -> [[f64; 24]; 6] {
@@ -904,6 +1047,132 @@ mod tests {
             "B-bar 16x16 tip deflection {tip_bbar_16} deviates from reference {ref_tip} by {:.2}%",
             rel_err_16 * 100.0
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod box_subdomain_tests {
+    use femr_core::{FemrError, Material, MaterialId};
+
+    use super::{
+        NAT_HEX, hex8_box_stiffness_subdomain, hex8_box_stress_at, hex8_elasticity_matrix,
+        hex8_shape_ref, hex8_stiffness,
+    };
+
+    const DIMS: [f64; 3] = [0.8, 0.5, 0.3];
+    const FULL: [f64; 2] = [-1.0, 1.0];
+
+    fn box_coords(origin: [f64; 3]) -> [[f64; 3]; 8] {
+        let mut coords = [[0.0_f64; 3]; 8];
+        for (c, &(r, s, t)) in coords.iter_mut().zip(NAT_HEX.iter()) {
+            *c = [
+                origin[0] + 0.5 * (1.0 + r) * DIMS[0],
+                origin[1] + 0.5 * (1.0 + s) * DIMS[1],
+                origin[2] + 0.5 * (1.0 + t) * DIMS[2],
+            ];
+        }
+        coords
+    }
+
+    fn max_rel_diff(a: &[[f64; 24]; 24], b: &[[f64; 24]; 24]) -> f64 {
+        let scale = a.iter().flatten().fold(0.0_f64, |m, v| m.max(v.abs()));
+        let diff = a
+            .iter()
+            .flatten()
+            .zip(b.iter().flatten())
+            .fold(0.0_f64, |m, (x, y)| m.max((x - y).abs()));
+        diff / scale
+    }
+
+    #[test]
+    fn shape_functions_partition_unity_and_interpolate_corners() {
+        let (n, dn) = hex8_shape_ref([0.3, -0.4, 0.7]);
+        assert!((n.iter().sum::<f64>() - 1.0).abs() < 1e-15);
+        for k in 0..3 {
+            assert!(dn.iter().map(|g| g[k]).sum::<f64>().abs() < 1e-15);
+        }
+        for (a, &(r, s, t)) in NAT_HEX.iter().enumerate() {
+            let (na, _) = hex8_shape_ref([r, s, t]);
+            for (b, &v) in na.iter().enumerate() {
+                let expected = if a == b { 1.0 } else { 0.0 };
+                assert!((v - expected).abs() < 1e-15);
+            }
+        }
+    }
+
+    #[test]
+    fn full_subdomain_matches_hex8_stiffness() -> Result<(), FemrError> {
+        let steel = Material::steel_s355(MaterialId(1));
+        let d = hex8_elasticity_matrix(&steel)?;
+        let k_box = hex8_box_stiffness_subdomain(DIMS, &d, FULL, FULL, FULL);
+        let k_ref = hex8_stiffness(box_coords([1.5, -2.0, 0.25]), &steel)?;
+        let rel = max_rel_diff(&k_box, &k_ref);
+        assert!(
+            rel <= 1e-12,
+            "full sub-box vs hex8_stiffness: rel diff {rel:e}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn octant_subdomains_sum_to_full_cell() -> Result<(), FemrError> {
+        let steel = Material::steel_s355(MaterialId(1));
+        let d = hex8_elasticity_matrix(&steel)?;
+        let k_full = hex8_box_stiffness_subdomain(DIMS, &d, FULL, FULL, FULL);
+        let halves = [[-1.0, 0.0], [0.0, 1.0]];
+        let mut k_sum = [[0.0_f64; 24]; 24];
+        for &t in &halves {
+            for &s in &halves {
+                for &r in &halves {
+                    let k_sub = hex8_box_stiffness_subdomain(DIMS, &d, r, s, t);
+                    for (row_sum, row_sub) in k_sum.iter_mut().zip(k_sub.iter()) {
+                        for (acc, &v) in row_sum.iter_mut().zip(row_sub.iter()) {
+                            *acc += v;
+                        }
+                    }
+                }
+            }
+        }
+        let rel = max_rel_diff(&k_full, &k_sum);
+        assert!(rel <= 1e-12, "octant sum vs full cell: rel diff {rel:e}");
+        Ok(())
+    }
+
+    #[test]
+    fn box_stress_is_exact_for_linear_displacement() -> Result<(), FemrError> {
+        let steel = Material::steel_s355(MaterialId(1));
+        let d = hex8_elasticity_matrix(&steel)?;
+        // u = G x with a general displacement gradient G (constant strain).
+        let grad = [
+            [1e-4, 2e-5, -3e-5],
+            [4e-5, -2e-4, 1e-5],
+            [-6e-5, 3e-5, 5e-5],
+        ];
+        let coords = box_coords([0.0; 3]);
+        let mut u_elem = [0.0_f64; 24];
+        for (a, x) in coords.iter().enumerate() {
+            for (i, g_row) in grad.iter().enumerate() {
+                u_elem[3 * a + i] = g_row[0] * x[0] + g_row[1] * x[1] + g_row[2] * x[2];
+            }
+        }
+        let eps = [
+            grad[0][0],
+            grad[1][1],
+            grad[2][2],
+            grad[0][1] + grad[1][0],
+            grad[1][2] + grad[2][1],
+            grad[2][0] + grad[0][2],
+        ];
+        let sig = hex8_box_stress_at(DIMS, &d, &u_elem, [0.3, -0.6, 0.2]);
+        for (r, d_row) in d.iter().enumerate() {
+            let expected: f64 = d_row.iter().zip(eps.iter()).map(|(a, b)| a * b).sum();
+            assert!(
+                (sig[r] - expected).abs() <= 1e-9 * expected.abs().max(1.0),
+                "sigma[{r}] = {} vs {expected}",
+                sig[r]
+            );
+        }
         Ok(())
     }
 }

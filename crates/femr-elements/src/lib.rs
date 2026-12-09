@@ -44,7 +44,8 @@ pub use mitc4::{
     shell4_global_stiffness, shell4_local_frame,
 };
 pub use solid::{
-    hex8_consistent_mass, hex8_elasticity_matrix, hex8_stiffness, hex8_stiffness_bbar, hex8_volume,
+    hex8_box_stiffness_subdomain, hex8_box_stress_at, hex8_consistent_mass, hex8_elasticity_matrix,
+    hex8_shape_ref, hex8_stiffness, hex8_stiffness_bbar, hex8_volume,
 };
 pub use tet::{
     tet_accumulate_bt_d_b_upper, tet_duffy36, tet_gauss4, tet_min_scaled_jacobian,

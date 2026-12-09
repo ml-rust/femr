@@ -5,6 +5,7 @@ pub mod error;
 pub mod ids;
 pub mod material;
 pub mod model;
+pub mod oracle;
 pub mod section;
 pub mod solid;
 
@@ -15,6 +16,7 @@ pub use model::{
     BeamDistributedLoad, DofMap, DofMask, Element, ElementKind, LoadCase, LoadCombination,
     NodalLoad, Node, StructuralModel, TriShellFormulation,
 };
+pub use oracle::InsideOracle;
 pub use section::{BeamSection, Section, SectionKind, ShellSection};
 pub use solid::{
     FixedTemperature, SolidMaterial, SolidNodalLoad, SolidSupport, SurfaceConvection,
