@@ -49,6 +49,24 @@ impl Default for TetStaticConfig {
     }
 }
 
+impl TetStaticConfig {
+    /// Rejects a non-positive or non-finite tolerance and a zero iteration cap.
+    pub(crate) fn validate(&self) -> Result<(), FemrError> {
+        if !self.tolerance.is_finite() || self.tolerance <= 0.0 {
+            return Err(FemrError::InvalidParameter(format!(
+                "static solver tolerance must be finite and > 0, got {}",
+                self.tolerance
+            )));
+        }
+        if self.max_iterations == 0 {
+            return Err(FemrError::InvalidParameter(
+                "static solver max_iterations must be >= 1".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Linear static solution of a tetrahedral problem in SI units.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TetStaticSolution {
@@ -153,17 +171,7 @@ where
 {
     let cancel = options.cancel.as_deref();
     check_cancelled(cancel)?;
-    if !config.tolerance.is_finite() || config.tolerance <= 0.0 {
-        return Err(FemrError::InvalidParameter(format!(
-            "static solver tolerance must be finite and > 0, got {}",
-            config.tolerance
-        )));
-    }
-    if config.max_iterations == 0 {
-        return Err(FemrError::InvalidParameter(
-            "static solver max_iterations must be >= 1".to_string(),
-        ));
-    }
+    config.validate()?;
     check_float_dtype::<R>(config.dtype)?;
     let mesh = problem.mesh;
     validate_mesh(mesh)?;

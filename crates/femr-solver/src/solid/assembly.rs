@@ -1,17 +1,17 @@
 //! Global CSR assembly of tetrahedral stiffness, consistent mass, geometric stiffness, thermal
-//! conductance, and consistent nodal load vectors.
+//! conductance and convection, and consistent nodal load vectors.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
 
 use femr_core::{
-    FemrError, SolidNodalLoad, SurfaceHeatFlux, SurfaceTraction, TetElements, TetMesh,
-    sorted_edge_key,
+    FemrError, SolidNodalLoad, SurfaceConvection, SurfaceHeatFlux, SurfaceTraction, TetElements,
+    TetMesh, sorted_edge_key,
 };
 use femr_elements::{
     tet4_conductance, tet4_scalar_geometric_stiffness, tet4_scalar_mass, tet4_stiffness,
     tet10_conductance, tet10_scalar_geometric_stiffness, tet10_scalar_mass, tet10_stiffness,
-    tri3_load_weights, tri6_load_weights,
+    tri3_load_weights, tri3_surface_mass, tri6_load_weights, tri6_surface_mass,
 };
 
 use crate::options::check_cancelled;
@@ -193,13 +193,25 @@ pub(crate) fn assemble_conductance(
 ) -> Result<SparseCsrMatrix, FemrError> {
     let n_nodes = mesh.nodes.len();
     let mut builder = TripletCsrBuilder::new(n_nodes, n_nodes);
+    add_conductance(mesh, mats, cancel, &mut builder)?;
+    Ok(builder.build())
+}
+
+/// Adds the volumetric conductance `int k grad(N_i) . grad(N_j) dV` (`W/K`) into `builder`
+/// (`n_nodes x n_nodes`).
+pub(crate) fn add_conductance(
+    mesh: &TetMesh,
+    mats: &ResolvedMaterials<'_>,
+    cancel: Option<&AtomicBool>,
+    builder: &mut TripletCsrBuilder,
+) -> Result<(), FemrError> {
     match &mesh.elements {
         TetElements::Tet4(elements) => {
             for (ei, e) in elements.iter().enumerate() {
                 poll_cancel(ei, cancel)?;
                 let k = mats.material(ei).thermal_conductivity_w_mk;
                 let ke = tet4_conductance(&coords4(&mesh.nodes, e), k)?;
-                scatter_scalar(e, &ke, &mut builder);
+                scatter_scalar(e, &ke, builder);
             }
         }
         TetElements::Tet10(elements) => {
@@ -207,11 +219,132 @@ pub(crate) fn assemble_conductance(
                 poll_cancel(ei, cancel)?;
                 let k = mats.material(ei).thermal_conductivity_w_mk;
                 let ke = tet10_conductance(&coords10(&mesh.nodes, e), k)?;
-                scatter_scalar(e, &ke, &mut builder);
+                scatter_scalar(e, &ke, builder);
             }
         }
     }
-    Ok(builder.build())
+    Ok(())
+}
+
+/// Boundary face resolved from a corner triangle: flat 3-node, or quadratic 6-node when every
+/// edge has a `Tet10` midside node (corners, then midsides `(0,1)`, `(1,2)`, `(2,0)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FaceNodes {
+    Tri3([usize; 3]),
+    Tri6([usize; 6]),
+}
+
+/// Resolves `tri` against the `Tet10` midside lookup of the mesh.
+pub(crate) fn resolve_face(mids: &BTreeMap<(usize, usize), usize>, tri: [usize; 3]) -> FaceNodes {
+    match (
+        mids.get(&sorted_edge_key(tri[0], tri[1])),
+        mids.get(&sorted_edge_key(tri[1], tri[2])),
+        mids.get(&sorted_edge_key(tri[2], tri[0])),
+    ) {
+        (Some(&m01), Some(&m12), Some(&m20)) => {
+            FaceNodes::Tri6([tri[0], tri[1], tri[2], m01, m12, m20])
+        }
+        _ => FaceNodes::Tri3(tri),
+    }
+}
+
+fn coords6(nodes: &[[f64; 3]], f: &[usize; 6]) -> [[f64; 3]; 6] {
+    f.map(|ni| nodes[ni])
+}
+
+/// Consistent surface mass `int(N_a N_b) dA` (`m^2`) of a resolved boundary face, padded to
+/// six nodes; only the first `len` nodes and rows are meaningful.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct FaceMass {
+    pub(crate) nodes: [usize; 6],
+    pub(crate) mass_m2: [[f64; 6]; 6],
+    pub(crate) len: usize,
+}
+
+/// Surface mass of `tri`; every node of `tri` (and its midsides) must index `mesh.nodes`.
+pub(crate) fn face_mass(
+    mesh: &TetMesh,
+    mids: &BTreeMap<(usize, usize), usize>,
+    tri: [usize; 3],
+) -> FaceMass {
+    match resolve_face(mids, tri) {
+        FaceNodes::Tri6(n6) => FaceMass {
+            nodes: n6,
+            mass_m2: tri6_surface_mass(&coords6(&mesh.nodes, &n6)),
+            len: 6,
+        },
+        FaceNodes::Tri3(t) => {
+            let m3 = tri3_surface_mass(mesh.nodes[t[0]], mesh.nodes[t[1]], mesh.nodes[t[2]]);
+            let mut mass_m2 = [[0.0_f64; 6]; 6];
+            for (dst, src) in mass_m2.iter_mut().zip(m3.iter()) {
+                dst[..3].copy_from_slice(src);
+            }
+            FaceMass {
+                nodes: [t[0], t[1], t[2], 0, 0, 0],
+                mass_m2,
+                len: 3,
+            }
+        }
+    }
+}
+
+/// Rejects non-finite or negative film coefficients, non-finite ambient temperatures, and
+/// triangles referencing nodes `>= n_nodes`; returns `true` when some boundary has `h > 0`.
+pub(crate) fn validate_convections(
+    convections: &[SurfaceConvection],
+    n_nodes: usize,
+) -> Result<bool, FemrError> {
+    let mut any_positive = false;
+    for conv in convections {
+        let h = conv.film_coefficient_w_m2k;
+        if !h.is_finite() || h < 0.0 {
+            return Err(FemrError::InvalidParameter(format!(
+                "convection film_coefficient_w_m2k must be finite and >= 0, got {h}"
+            )));
+        }
+        if !conv.ambient_temperature_k.is_finite() {
+            return Err(FemrError::InvalidParameter(format!(
+                "convection ambient_temperature_k must be finite, got {}",
+                conv.ambient_temperature_k
+            )));
+        }
+        if conv.triangles.iter().flatten().any(|&n| n >= n_nodes) {
+            return Err(FemrError::InvalidParameter(
+                "convection triangle references out-of-range node".to_string(),
+            ));
+        }
+        any_positive |= h > 0.0 && !conv.triangles.is_empty();
+    }
+    Ok(any_positive)
+}
+
+/// Adds the convective (Robin) terms `int h N_a N_b dA` into `builder` and
+/// `int h T_ambient N_a dA` (`W`) into `q_global` for validated `convections`.
+pub(crate) fn add_convection(
+    mesh: &TetMesh,
+    convections: &[SurfaceConvection],
+    builder: &mut TripletCsrBuilder,
+    q_global: &mut [f64],
+) {
+    let mids = mesh.edge_midside_lookup();
+    for conv in convections {
+        let h = conv.film_coefficient_w_m2k;
+        if h == 0.0 {
+            continue;
+        }
+        for &tri in &conv.triangles {
+            let face = face_mass(mesh, &mids, tri);
+            let nodes = &face.nodes[..face.len];
+            for (&na, row) in nodes.iter().zip(face.mass_m2.iter()) {
+                let row = &row[..face.len];
+                // Row sum of the surface mass is int(N_a) dA because sum_b N_b = 1.
+                q_global[na] += h * conv.ambient_temperature_k * row.iter().sum::<f64>();
+                for (&nb, &m_ab) in nodes.iter().zip(row.iter()) {
+                    builder.add(na, nb, h * m_ab);
+                }
+            }
+        }
+    }
 }
 
 fn scatter_scalar<const N: usize>(
@@ -235,29 +368,26 @@ fn integrate_triangle_load<const D: usize>(
     value: [f64; D],
     rhs: &mut [f64],
 ) {
-    if let (Some(&m01), Some(&m12), Some(&m20)) = (
-        mids.get(&sorted_edge_key(tri[0], tri[1])),
-        mids.get(&sorted_edge_key(tri[1], tri[2])),
-        mids.get(&sorted_edge_key(tri[2], tri[0])),
-    ) {
-        let nodes6 = [tri[0], tri[1], tri[2], m01, m12, m20];
-        let mut x6 = [[0.0_f64; 3]; 6];
-        for (slot, &ni) in x6.iter_mut().zip(nodes6.iter()) {
-            *slot = mesh.nodes[ni];
-        }
-        for qp in tri6_load_weights(&x6) {
-            for (&w, &ni) in qp.iter().zip(nodes6.iter()) {
-                let base = ni * D;
-                for (slot, &v) in rhs[base..base + D].iter_mut().zip(value.iter()) {
-                    *slot += w * v;
-                }
+    match resolve_face(mids, tri) {
+        FaceNodes::Tri6(nodes6) => {
+            for qp in tri6_load_weights(&coords6(&mesh.nodes, &nodes6)) {
+                add_weighted(&nodes6, &qp, value, rhs);
             }
         }
-        return;
+        FaceNodes::Tri3(t) => {
+            let weights = tri3_load_weights(mesh.nodes[t[0]], mesh.nodes[t[1]], mesh.nodes[t[2]]);
+            add_weighted(&t, &weights, value, rhs);
+        }
     }
+}
 
-    let weights = tri3_load_weights(mesh.nodes[tri[0]], mesh.nodes[tri[1]], mesh.nodes[tri[2]]);
-    for (&w, &ni) in weights.iter().zip(tri.iter()) {
+fn add_weighted<const D: usize>(
+    nodes: &[usize],
+    weights: &[f64],
+    value: [f64; D],
+    rhs: &mut [f64],
+) {
+    for (&w, &ni) in weights.iter().zip(nodes.iter()) {
         let base = ni * D;
         for (slot, &v) in rhs[base..base + D].iter_mut().zip(value.iter()) {
             *slot += w * v;

@@ -279,6 +279,19 @@ pub struct SurfaceHeatFlux {
     pub flux_w_m2: f64,
 }
 
+/// Convective (Robin) surface heat transfer `q_n = h (T_ambient - T)` into the solid, integrated
+/// over boundary corner triangles.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceConvection {
+    /// Corner triangles `[n0, n1, n2]` on the convecting surface (`Tet10` midsides resolved
+    /// from the mesh).
+    pub triangles: Vec<[usize; 3]>,
+    /// Film coefficient `h` in `W/(m^2*K)` (`>= 0`).
+    pub film_coefficient_w_m2k: f64,
+    /// Ambient fluid temperature in K.
+    pub ambient_temperature_k: f64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::{SolidMaterial, TetElements, TetMesh, TetOrder, sorted_edge_key};

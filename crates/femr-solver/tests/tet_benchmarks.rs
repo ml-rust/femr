@@ -508,6 +508,7 @@ fn modal_thermal_and_buckling_analytical_gates() -> TestResult {
             materials: TetMaterials::Uniform(&mat),
             fixed_temperatures: &fixed,
             heat_fluxes: &[],
+            convections: &[],
         },
         DType::F64,
         &opts,

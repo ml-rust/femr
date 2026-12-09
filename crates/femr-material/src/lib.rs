@@ -20,6 +20,7 @@ pub mod fatigue;
 pub mod hyperelastic;
 pub mod model;
 pub mod plasticity;
+pub mod thermoelastic;
 pub mod voigt;
 
 pub use elastic::{ElasticState, LinearElastic};
@@ -29,6 +30,7 @@ pub use fatigue::{FatigueSpec, goodman_safety_factor};
 pub use hyperelastic::{HyperelasticModel, HyperelasticResponse};
 pub use model::{ConstitutiveModel, FiniteStrainModel, MaterialPointUpdate};
 pub use plasticity::{J2Plasticity, J2State};
+pub use thermoelastic::ThermoelasticMaterial;
 pub use voigt::{
     Matrix6, VOIGT_PAIRS, Vector6, bond_stress_matrix, rotate_stress_to_material, rotation_about_y,
     rotation_about_z, von_mises_stress,

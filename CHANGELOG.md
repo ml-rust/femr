@@ -18,6 +18,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `materials`: plasticity, rubber-like, and orthotropic materials now work at the material-point level from any element, with composite failure and fatigue checks, and reject invalid parameters when created. Use the new `femr-material` crate and build each material through its constructor.
 - `nonlinear`: Nonlinear static problems can be solved in load steps with Newton iterations, optional backtracking, contact-style active sets, and per-step convergence history. Implement `NonlinearProblem` for the model and call `solve_nonlinear_static`.
 - `plasticity`: Tetrahedral parts can now yield and harden under load, reporting plastic strain and stress per element and per load step. Give each element a J2 plasticity material and call `solve_tet_elastoplastic`.
+- `thermal`: Tetrahedral temperature solves now handle surfaces cooled or heated by a surrounding fluid, and report heat flux in each element, heat drawn at fixed temperatures, heat lost to the fluid, and the overall heat balance. Give each such surface its film coefficient and fluid temperature and pass them with the thermal problem.
+- `thermoelastic`: Tetrahedral parts can now be loaded by a temperature field, reporting displacements, thermal strain, mechanical stress, and reactions. Give each element a thermoelastic material with its expansion coefficient and call `solve_tet_thermoelastic` with the nodal temperatures and the stress-free reference temperature.
 
 ## [0.5.0] - 2026-12-09
 

@@ -43,6 +43,6 @@ pub use tet::{
     tet4_scalar_geometric_stiffness, tet4_scalar_mass, tet4_shape_gradients, tet4_stiffness,
     tet4_stress, tet10_conductance, tet10_extrapolate_nodal_stresses, tet10_gauss_stresses,
     tet10_jacobian, tet10_min_gauss_det_j, tet10_scalar_geometric_stiffness, tet10_scalar_mass,
-    tet10_shape, tet10_stiffness, tet10_volume, tri3_load_weights, tri6_load_weights,
-    von_mises_stress,
+    tet10_shape, tet10_stiffness, tet10_volume, tri3_load_weights, tri3_surface_mass,
+    tri6_load_weights, tri6_surface_mass, von_mises_stress,
 };

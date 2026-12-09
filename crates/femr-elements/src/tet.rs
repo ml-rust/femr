@@ -496,11 +496,42 @@ pub fn tri3_load_weights(p0: [f64; 3], p1: [f64; 3], p2: [f64; 3]) -> [f64; 3] {
 /// Gauss-Legendre rule exact to degree 5.
 #[must_use]
 pub fn tri6_load_weights(x6: &[[f64; 3]; 6]) -> [[f64; 6]; 9] {
+    tri6_quadrature(x6).map(|(phi, da)| phi.map(|p| da * p))
+}
+
+/// Returns the consistent surface mass `int(N_a N_b) dA` (`m^2`) of a flat 3-node triangle,
+/// `area / 12 * [[2, 1, 1], [1, 2, 1], [1, 1, 2]]`.
+#[must_use]
+pub fn tri3_surface_mass(p0: [f64; 3], p1: [f64; 3], p2: [f64; 3]) -> [[f64; 3]; 3] {
+    let area = 0.5 * norm3(cross3(sub3(p1, p0), sub3(p2, p0)));
+    let diag = area / 6.0;
+    let off = area / 12.0;
+    [[diag, off, off], [off, diag, off], [off, off, diag]]
+}
+
+/// Returns the consistent surface mass `int(N_a N_b) dA` (`m^2`) of a 6-node quadratic triangle
+/// (node order as [`tri6_load_weights`]) with the same 9-point rule, exact on flat triangles.
+#[must_use]
+pub fn tri6_surface_mass(x6: &[[f64; 3]; 6]) -> [[f64; 6]; 6] {
+    let mut m = [[0.0_f64; 6]; 6];
+    for (phi, da) in tri6_quadrature(x6) {
+        for (row, &pa) in m.iter_mut().zip(phi.iter()) {
+            for (cell, &pb) in row.iter_mut().zip(phi.iter()) {
+                *cell += da * pa * pb;
+            }
+        }
+    }
+    m
+}
+
+/// 9-point collapsed Gauss-Legendre rule of a 6-node triangle: per point the shape values
+/// `phi_a` and the area element `dA` (`m^2`), exact to degree 5 on flat triangles.
+fn tri6_quadrature(x6: &[[f64; 3]; 6]) -> [([f64; 6], f64); 9] {
     let s35 = (3.0_f64 / 5.0).sqrt();
     let gl_x = [0.5 - 0.5 * s35, 0.5, 0.5 + 0.5 * s35];
     let gl_w = [5.0 / 18.0, 8.0 / 18.0, 5.0 / 18.0];
 
-    let mut out = [[0.0_f64; 6]; 9];
+    let mut out = [([0.0_f64; 6], 0.0_f64); 9];
     let mut q = 0usize;
     for (&u, &wu) in gl_x.iter().zip(gl_w.iter()) {
         let xi = 1.0 - u;
@@ -542,9 +573,7 @@ pub fn tri6_load_weights(x6: &[[f64; 3]; 6]) -> [[f64; 6]; 9] {
                 }
             }
             let da = norm3(cross3(t_xi, t_eta)) * (wu * wv * u);
-            for (slot, &p) in out[q].iter_mut().zip(phi.iter()) {
-                *slot = da * p;
-            }
+            out[q] = (phi, da);
             q += 1;
         }
     }
@@ -707,7 +736,7 @@ mod tests {
     use super::{
         tet_duffy36, tet_gauss4, tet4_scalar_mass, tet4_stiffness,
         tet10_extrapolate_nodal_stresses, tet10_gauss_stresses, tet10_scalar_mass, tet10_stiffness,
-        tet10_volume, tri6_load_weights,
+        tet10_volume, tri3_surface_mass, tri6_load_weights, tri6_surface_mass,
     };
 
     fn unit_tet10() -> [[f64; 3]; 10] {
@@ -829,5 +858,36 @@ mod tests {
         ];
         let total: f64 = tri6_load_weights(&x6).iter().flatten().sum();
         assert!((total - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn surface_mass_matches_closed_form() {
+        // Flat right triangle with legs 2 and 1: area 1 m^2.
+        let m3 = tri3_surface_mass([0.0; 3], [2.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let total3: f64 = m3.iter().flatten().sum();
+        assert!((total3 - 1.0).abs() < 1e-14);
+        assert!((m3[0][0] - 1.0 / 6.0).abs() < 1e-14);
+        assert!((m3[0][1] - 1.0 / 12.0).abs() < 1e-14);
+
+        let x6 = [
+            [0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 0.5, 0.0],
+            [0.0, 0.5, 0.0],
+        ];
+        let m6 = tri6_surface_mass(&x6);
+        let total6: f64 = m6.iter().flatten().sum();
+        assert!((total6 - 1.0).abs() < 1e-12);
+        // Exact quadratic-triangle mass: corner diagonal A/30, midside diagonal 8A/45.
+        assert!((m6[0][0] - 1.0 / 30.0).abs() < 1e-12);
+        assert!((m6[3][3] - 8.0 / 45.0).abs() < 1e-12);
+        // Row sums reproduce the consistent load weights.
+        let weights = tri6_load_weights(&x6);
+        for (a, row) in m6.iter().enumerate() {
+            let w_a: f64 = weights.iter().map(|qp| qp[a]).sum();
+            assert!((row.iter().sum::<f64>() - w_a).abs() < 1e-12);
+        }
     }
 }

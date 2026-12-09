@@ -17,6 +17,6 @@ pub use model::{
 };
 pub use section::{BeamSection, Section, SectionKind, ShellSection};
 pub use solid::{
-    FixedTemperature, SolidMaterial, SolidNodalLoad, SolidSupport, SurfaceHeatFlux,
-    SurfaceTraction, TetElements, TetMesh, TetOrder, sorted_edge_key,
+    FixedTemperature, SolidMaterial, SolidNodalLoad, SolidSupport, SurfaceConvection,
+    SurfaceHeatFlux, SurfaceTraction, TetElements, TetMesh, TetOrder, sorted_edge_key,
 };

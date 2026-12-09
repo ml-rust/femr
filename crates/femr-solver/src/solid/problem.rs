@@ -2,8 +2,8 @@
 //! validation (including geometric rigid-body restraint checks).
 
 use femr_core::{
-    FemrError, FixedTemperature, SolidMaterial, SolidNodalLoad, SolidSupport, SurfaceHeatFlux,
-    SurfaceTraction, TetElements, TetMesh,
+    FemrError, FixedTemperature, SolidMaterial, SolidNodalLoad, SolidSupport, SurfaceConvection,
+    SurfaceHeatFlux, SurfaceTraction, TetElements, TetMesh,
 };
 use femr_elements::{tet_min_scaled_jacobian, tet_signed_volume6, tet10_min_gauss_det_j};
 
@@ -172,6 +172,48 @@ pub struct TetThermalProblem<'a> {
     pub fixed_temperatures: &'a [FixedTemperature],
     /// Surface heat fluxes into the solid.
     pub heat_fluxes: &'a [SurfaceHeatFlux],
+    /// Convective (film) boundaries exchanging heat with an ambient fluid.
+    pub convections: &'a [SurfaceConvection],
+}
+
+impl<'a> TetThermalProblem<'a> {
+    /// Creates a single-material problem with prescribed temperatures and no heat fluxes or
+    /// convection.
+    #[must_use]
+    pub const fn new(
+        mesh: &'a TetMesh,
+        material: &'a SolidMaterial,
+        fixed_temperatures: &'a [FixedTemperature],
+    ) -> Self {
+        Self {
+            mesh,
+            materials: TetMaterials::Uniform(material),
+            fixed_temperatures,
+            heat_fluxes: &[],
+            convections: &[],
+        }
+    }
+
+    /// Returns this problem with the given surface heat fluxes.
+    #[must_use]
+    pub fn with_heat_fluxes(mut self, heat_fluxes: &'a [SurfaceHeatFlux]) -> Self {
+        self.heat_fluxes = heat_fluxes;
+        self
+    }
+
+    /// Returns this problem with the given convective boundaries.
+    #[must_use]
+    pub fn with_convections(mut self, convections: &'a [SurfaceConvection]) -> Self {
+        self.convections = convections;
+        self
+    }
+
+    /// Returns this problem with a per-element material assignment.
+    #[must_use]
+    pub fn with_materials(mut self, materials: TetMaterials<'a>) -> Self {
+        self.materials = materials;
+        self
+    }
 }
 
 /// Geometric quality metrics of a tetrahedral mesh.
