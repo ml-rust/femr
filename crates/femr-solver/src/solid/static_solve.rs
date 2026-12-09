@@ -107,7 +107,7 @@ where
         return Ok((full_u, 0.0));
     }
 
-    let g2f = global_to_free_map(n_dof, free);
+    let g2f = global_to_free_map(n_dof, free)?;
     let k_ff = principal_submatrix(k_global, free, &g2f);
     let mut rhs: Vec<f64> = free.iter().map(|&g| f_global[g]).collect();
     if !cons.is_empty() && u_c.iter().any(|&v| v != 0.0) {

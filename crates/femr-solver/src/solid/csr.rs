@@ -105,13 +105,26 @@ pub(crate) fn to_dense(a: &SparseCsrMatrix) -> Vec<f64> {
     dense
 }
 
-/// Builds the global-to-free DOF map.
-pub(crate) fn global_to_free_map(n_dof: usize, free: &[usize]) -> Vec<Option<usize>> {
+/// Builds the global-to-free DOF map, rejecting out-of-range or repeated free DOFs.
+pub(crate) fn global_to_free_map(
+    n_dof: usize,
+    free: &[usize],
+) -> Result<Vec<Option<usize>>, FemrError> {
     let mut map = vec![None; n_dof];
-    for (f_idx, &g_dof) in free.iter().enumerate() {
-        map[g_dof] = Some(f_idx);
+    for (f_idx, &g) in free.iter().enumerate() {
+        let Some(slot) = map.get_mut(g) else {
+            return Err(FemrError::InvalidParameter(format!(
+                "free DOF {g} is out of range for ndof {n_dof}"
+            )));
+        };
+        if slot.is_some() {
+            return Err(FemrError::InvalidParameter(format!(
+                "free DOF {g} is listed more than once"
+            )));
+        }
+        *slot = Some(f_idx);
     }
-    map
+    Ok(map)
 }
 
 /// Extracts the principal submatrix `A[free, free]` in `O(nnz)`.

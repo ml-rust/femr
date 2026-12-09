@@ -136,7 +136,7 @@ where
         ));
     }
 
-    let g2f = global_to_free_map(n_dof, &free);
+    let g2f = global_to_free_map(n_dof, &free)?;
     let k_ff_csr = principal_submatrix(&k_global, &free, &g2f);
     let m_ff_csr = principal_submatrix(&m_global, &free, &g2f);
 
@@ -312,7 +312,7 @@ where
     let k_g_global = assemble_geometric_stiffness(mesh, &mats, &full_u, cancel)?;
     check_cancelled(cancel)?;
 
-    let g2f = global_to_free_map(n_dof, &free);
+    let g2f = global_to_free_map(n_dof, &free)?;
     let k_ff_csr = principal_submatrix(&k_global, &free, &g2f);
     let kg_ff_csr = principal_submatrix(&k_g_global, &free, &g2f);
 

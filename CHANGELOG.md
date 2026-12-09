@@ -14,6 +14,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `loads`: Spinning, twisting, and bearing loads on tetrahedral meshes convert into equivalent nodal forces. Build them from the rotation axis or bore and apply them as nodal loads.
 - `materials`: structural and solid materials now give their full 3D stiffness directly. Ask the material for its stiffness instead of building it by hand.
 - `materials`: plasticity, rubber-like, and orthotropic materials now work at the material-point level from any element, with composite failure and fatigue checks, and reject invalid parameters when created. Use the new `femr-material` crate and build each material through its constructor.
+- `nonlinear`: Nonlinear static problems can be solved in load steps with Newton iterations, optional backtracking, contact-style active sets, and per-step convergence history. Implement `NonlinearProblem` for the model and call `solve_nonlinear_static`.
 
 ## [0.5.0] - 2026-12-09
 
