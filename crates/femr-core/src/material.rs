@@ -182,24 +182,12 @@ impl MaterialKind {
     /// (`gamma_ij = 2 * eps_ij`), so `sigma = D * eps`.
     pub fn elasticity_matrix(&self) -> Result<[[f64; 6]; 6], FemrError> {
         self.validate()?;
-        let mut d = [[0.0_f64; 6]; 6];
-        match *self {
+        let d = match *self {
             Self::Isotropic {
                 elastic_modulus_pa: e,
                 poisson_ratio: nu,
                 ..
-            } => {
-                let c = e / ((1.0 + nu) * (1.0 - 2.0 * nu));
-                let g = e / (2.0 * (1.0 + nu));
-                for (r, row) in d.iter_mut().enumerate().take(3) {
-                    for (c_idx, val) in row.iter_mut().enumerate().take(3) {
-                        *val = if r == c_idx { c * (1.0 - nu) } else { c * nu };
-                    }
-                }
-                d[3][3] = g;
-                d[4][4] = g;
-                d[5][5] = g;
-            }
+            } => isotropic_elasticity_matrix(e, nu),
             Self::Orthotropic {
                 ex_pa,
                 ey_pa,
@@ -221,6 +209,7 @@ impl MaterialKind {
                     - nu_xz * nu_zx
                     - 2.0 * nu_xy * nu_yz * nu_zx;
 
+                let mut d = [[0.0_f64; 6]; 6];
                 let c01 = ex_pa * (nu_yx + nu_yz * nu_zx) / delta;
                 let c02 = ex_pa * (nu_zx + nu_yx * nu_zy) / delta;
                 let c12 = ey_pa * (nu_zy + nu_xy * nu_zx) / delta;
@@ -236,8 +225,9 @@ impl MaterialKind {
                 d[3][3] = g_xy_pa;
                 d[4][4] = g_yz_pa;
                 d[5][5] = g_xz_pa;
+                d
             }
-        }
+        };
         Ok(d)
     }
 
@@ -250,6 +240,26 @@ impl MaterialKind {
             }
         }
     }
+}
+
+/// Builds the isotropic `6x6` elasticity matrix `D` (Pa) from Young's modulus `e` (Pa) and
+/// Poisson's ratio `nu`, without validation.
+///
+/// Voigt order is `[xx, yy, zz, xy, yz, xz]` with engineering shear strains. Callers must
+/// validate `e > 0` and `-1 < nu < 0.5` first.
+pub(crate) fn isotropic_elasticity_matrix(e: f64, nu: f64) -> [[f64; 6]; 6] {
+    let mut d = [[0.0_f64; 6]; 6];
+    let c = e / ((1.0 + nu) * (1.0 - 2.0 * nu));
+    let g = e / (2.0 * (1.0 + nu));
+    for (r, row) in d.iter_mut().enumerate().take(3) {
+        for (c_idx, val) in row.iter_mut().enumerate().take(3) {
+            *val = if r == c_idx { c * (1.0 - nu) } else { c * nu };
+        }
+    }
+    d[3][3] = g;
+    d[4][4] = g;
+    d[5][5] = g;
+    d
 }
 
 /// Named structural material entry stored in a [`crate::model::StructuralModel`].

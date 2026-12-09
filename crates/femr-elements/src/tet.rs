@@ -7,29 +7,9 @@
 //! uses a 36-point collapsed (Duffy) Gauss-Legendre rule with strictly positive weights that
 //! integrates `N_i N_j det(J)` exactly on straight and curved elements up to degree 6.
 
-use femr_core::{FemrError, SolidMaterial};
+use femr_core::FemrError;
 
 use crate::math::{cross3, dot3, norm3, sub3};
-
-/// Builds the `6x6` isotropic linear elasticity matrix `D` (`Pa`) in Voigt strain order
-/// `[eps_xx, eps_yy, eps_zz, gamma_xy, gamma_yz, gamma_zx]`.
-pub fn isotropic_elasticity_matrix(material: &SolidMaterial) -> Result<[[f64; 6]; 6], FemrError> {
-    material.validate()?;
-    let e = material.elastic_modulus_pa;
-    let nu = material.poisson_ratio;
-    let fac = e / ((1.0 + nu) * (1.0 - 2.0 * nu));
-    let c11 = fac * (1.0 - nu);
-    let c12 = fac * nu;
-    let c44 = fac * 0.5 * (1.0 - 2.0 * nu);
-    Ok([
-        [c11, c12, c12, 0.0, 0.0, 0.0],
-        [c12, c11, c12, 0.0, 0.0, 0.0],
-        [c12, c12, c11, 0.0, 0.0, 0.0],
-        [0.0, 0.0, 0.0, c44, 0.0, 0.0],
-        [0.0, 0.0, 0.0, 0.0, c44, 0.0],
-        [0.0, 0.0, 0.0, 0.0, 0.0, c44],
-    ])
-}
 
 /// Returns the von Mises equivalent stress of a Voigt stress `[sxx, syy, szz, sxy, syz, szx]`.
 #[must_use]
@@ -681,7 +661,7 @@ mod tests {
     use femr_core::{FemrError, SolidMaterial};
 
     use super::{
-        isotropic_elasticity_matrix, tet_duffy36, tet_gauss4, tet4_scalar_mass, tet4_stiffness,
+        tet_duffy36, tet_gauss4, tet4_scalar_mass, tet4_stiffness,
         tet10_extrapolate_nodal_stresses, tet10_gauss_stresses, tet10_scalar_mass, tet10_stiffness,
         tet10_volume, tri6_load_weights,
     };
@@ -724,7 +704,7 @@ mod tests {
 
     #[test]
     fn tet_stiffness_symmetric_with_rigid_body_null_space() -> Result<(), FemrError> {
-        let d = isotropic_elasticity_matrix(&SolidMaterial::steel())?;
+        let d = SolidMaterial::steel().elasticity_matrix()?;
         let x = unit_tet10();
         let k10 = tet10_stiffness(&x, &d)?;
         let k4 = tet4_stiffness(&[x[0], x[1], x[2], x[3]], &d)?;
@@ -775,7 +755,7 @@ mod tests {
 
     #[test]
     fn tet10_linear_field_gives_constant_stress_and_exact_extrapolation() -> Result<(), FemrError> {
-        let d = isotropic_elasticity_matrix(&SolidMaterial::steel())?;
+        let d = SolidMaterial::steel().elasticity_matrix()?;
         let x = unit_tet10();
         let mut u = [0.0_f64; 30];
         for (a, p) in x.iter().enumerate() {

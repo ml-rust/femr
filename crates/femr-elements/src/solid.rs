@@ -4,7 +4,7 @@
 //! Stiffness and consistent mass matrices use `2x2x2` Gauss-Legendre integration with
 //! strict positivity validation of the `3x3` Jacobian determinant at every quadrature point.
 
-use femr_core::{FemrError, Material, MaterialKind};
+use femr_core::{FemrError, Material};
 
 use crate::math::{
     GEOM_LEN_TOL, check_coords_finite, check_non_negative, det3, dot3, gauss_points_2, inv3, sub3,
@@ -24,71 +24,10 @@ const NAT_HEX: [(f64, f64, f64); 8] = [
 
 /// Builds the exact `6x6` 3D linear elasticity constitutive matrix `D` (`Pa`) in Voigt strain
 /// order `[eps_xx, eps_yy, eps_zz, gamma_xy, gamma_yz, gamma_zx]`.
+///
+/// Validates the material and delegates to [`femr_core::MaterialKind::elasticity_matrix`].
 pub fn hex8_elasticity_matrix(material: &Material) -> Result<[[f64; 6]; 6], FemrError> {
-    material.validate()?;
-
-    let mut d = [[0.0_f64; 6]; 6];
-    match material.kind {
-        MaterialKind::Isotropic {
-            elastic_modulus_pa,
-            poisson_ratio,
-            ..
-        } => {
-            let c = elastic_modulus_pa / ((1.0 + poisson_ratio) * (1.0 - 2.0 * poisson_ratio));
-            let diag = c * (1.0 - poisson_ratio);
-            let off = c * poisson_ratio;
-            let shear = elastic_modulus_pa / (2.0 * (1.0 + poisson_ratio));
-
-            d[0][0] = diag;
-            d[1][1] = diag;
-            d[2][2] = diag;
-            d[0][1] = off;
-            d[0][2] = off;
-            d[1][0] = off;
-            d[1][2] = off;
-            d[2][0] = off;
-            d[2][1] = off;
-            d[3][3] = shear;
-            d[4][4] = shear;
-            d[5][5] = shear;
-        }
-        MaterialKind::Orthotropic {
-            ex_pa,
-            ey_pa,
-            ez_pa,
-            nu_xy,
-            nu_yz,
-            nu_xz,
-            g_xy_pa,
-            g_yz_pa,
-            g_xz_pa,
-            ..
-        } => {
-            let nu_yx = nu_xy * (ey_pa / ex_pa);
-            let nu_zy = nu_yz * (ez_pa / ey_pa);
-            let nu_zx = nu_xz * (ez_pa / ex_pa);
-            let delta =
-                1.0 - nu_xy * nu_yx - nu_yz * nu_zy - nu_xz * nu_zx - 2.0 * nu_xy * nu_yz * nu_zx;
-
-            let c01 = (nu_xy * ey_pa + nu_yz * nu_xz * ez_pa) / delta;
-            let c02 = ez_pa * (nu_xz + nu_xy * nu_yz) / delta;
-            let c12 = ez_pa * (nu_yz + nu_yx * nu_xz) / delta;
-
-            d[0][0] = ex_pa * (1.0 - nu_yz * nu_zy) / delta;
-            d[1][1] = ey_pa * (1.0 - nu_xz * nu_zx) / delta;
-            d[2][2] = ez_pa * (1.0 - nu_xy * nu_yx) / delta;
-            d[0][1] = c01;
-            d[1][0] = c01;
-            d[0][2] = c02;
-            d[2][0] = c02;
-            d[1][2] = c12;
-            d[2][1] = c12;
-            d[3][3] = g_xy_pa;
-            d[4][4] = g_yz_pa;
-            d[5][5] = g_xz_pa;
-        }
-    }
-    Ok(d)
+    material.kind.elasticity_matrix()
 }
 
 /// Integrates the volume (`m^3`) of an 8-node hexahedron via `2x2x2` Gauss-Legendre quadrature,
@@ -427,6 +366,112 @@ mod tests {
             sum += ui * row_dot;
         }
         sum
+    }
+
+    /// Previous standalone orthotropic formula, kept as the reference for the delegation.
+    fn legacy_orthotropic_d(kind: MaterialKind) -> Option<[[f64; 6]; 6]> {
+        let MaterialKind::Orthotropic {
+            ex_pa,
+            ey_pa,
+            ez_pa,
+            nu_xy,
+            nu_yz,
+            nu_xz,
+            g_xy_pa,
+            g_yz_pa,
+            g_xz_pa,
+            ..
+        } = kind
+        else {
+            return None;
+        };
+        let mut d = [[0.0_f64; 6]; 6];
+        let nu_yx = nu_xy * (ey_pa / ex_pa);
+        let nu_zy = nu_yz * (ez_pa / ey_pa);
+        let nu_zx = nu_xz * (ez_pa / ex_pa);
+        let delta =
+            1.0 - nu_xy * nu_yx - nu_yz * nu_zy - nu_xz * nu_zx - 2.0 * nu_xy * nu_yz * nu_zx;
+
+        let c01 = (nu_xy * ey_pa + nu_yz * nu_xz * ez_pa) / delta;
+        let c02 = ez_pa * (nu_xz + nu_xy * nu_yz) / delta;
+        let c12 = ez_pa * (nu_yz + nu_yx * nu_xz) / delta;
+
+        d[0][0] = ex_pa * (1.0 - nu_yz * nu_zy) / delta;
+        d[1][1] = ey_pa * (1.0 - nu_xz * nu_zx) / delta;
+        d[2][2] = ez_pa * (1.0 - nu_xy * nu_yx) / delta;
+        d[0][1] = c01;
+        d[1][0] = c01;
+        d[0][2] = c02;
+        d[2][0] = c02;
+        d[1][2] = c12;
+        d[2][1] = c12;
+        d[3][3] = g_xy_pa;
+        d[4][4] = g_yz_pa;
+        d[5][5] = g_xz_pa;
+        Some(d)
+    }
+
+    #[test]
+    fn orthotropic_elasticity_matches_legacy_hex8_formula() -> Result<(), FemrError> {
+        let kinds = [
+            MaterialKind::Orthotropic {
+                ex_pa: 140.0e9,
+                ey_pa: 10.0e9,
+                ez_pa: 12.0e9,
+                nu_xy: 0.3,
+                nu_yz: 0.4,
+                nu_xz: 0.25,
+                g_xy_pa: 5.0e9,
+                g_yz_pa: 3.5e9,
+                g_xz_pa: 4.5e9,
+                density_kg_m3: 1600.0,
+            },
+            MaterialKind::Orthotropic {
+                ex_pa: 3.5e9,
+                ey_pa: 2.1e9,
+                ez_pa: 1.4e9,
+                nu_xy: 0.36,
+                nu_yz: 0.31,
+                nu_xz: 0.28,
+                g_xy_pa: 1.2e9,
+                g_yz_pa: 0.6e9,
+                g_xz_pa: 0.8e9,
+                density_kg_m3: 1240.0,
+            },
+            MaterialKind::Orthotropic {
+                ex_pa: 10.0e9,
+                ey_pa: 10.0e9,
+                ez_pa: 10.0e9,
+                nu_xy: 0.2,
+                nu_yz: 0.2,
+                nu_xz: 0.2,
+                g_xy_pa: 4.0e9,
+                g_yz_pa: 4.0e9,
+                g_xz_pa: 4.0e9,
+                density_kg_m3: 1000.0,
+            },
+        ];
+        for (id, kind) in (1_u32..).zip(kinds) {
+            let material = Material::new(MaterialId(id), "ortho", kind)?;
+            let d_new = hex8_elasticity_matrix(&material)?;
+            let d_old = legacy_orthotropic_d(kind).ok_or_else(|| {
+                FemrError::InvalidParameter("reference requires an orthotropic material".into())
+            })?;
+            for (r, (row_new, row_old)) in d_new.iter().zip(d_old.iter()).enumerate() {
+                for (c, (&a, &b)) in row_new.iter().zip(row_old.iter()).enumerate() {
+                    let scale = a.abs().max(b.abs());
+                    if scale == 0.0 {
+                        assert!(a == 0.0 && b == 0.0, "D[{r}][{c}]: {a} vs {b}");
+                    } else {
+                        assert!(
+                            (a - b).abs() <= 1e-12 * scale,
+                            "D[{r}][{c}] material {id}: new {a} vs legacy {b}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

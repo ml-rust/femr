@@ -5,9 +5,7 @@ use femr_core::{
     FemrError, FixedTemperature, SolidMaterial, SolidNodalLoad, SolidSupport, SurfaceHeatFlux,
     SurfaceTraction, TetElements, TetMesh,
 };
-use femr_elements::{
-    isotropic_elasticity_matrix, tet_min_scaled_jacobian, tet_signed_volume6, tet10_min_gauss_det_j,
-};
+use femr_elements::{tet_min_scaled_jacobian, tet_signed_volume6, tet10_min_gauss_det_j};
 
 use crate::solid::vec3::{norm3, scale3, sub3};
 
@@ -57,7 +55,7 @@ impl<'a> TetMaterials<'a> {
         }
         let mut d_mats = Vec::with_capacity(materials.len());
         for mat in materials {
-            d_mats.push(isotropic_elasticity_matrix(mat)?);
+            d_mats.push(mat.elasticity_matrix()?);
         }
         Ok(ResolvedMaterials {
             materials,

@@ -10,10 +10,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - `materials`: plasticity, rubber-like (Neo-Hookean, Mooney-Rivlin, Ogden), and orthotropic materials now work at the material-point level from any element, with composite failure (Tsai-Wu) and fatigue (Goodman) checks. Use the new `femr-material` crate.
-- `materials`: isotropic and orthotropic materials now give their full 3D stiffness directly.
 - `solid`: Tetrahedral meshes (4-node and 10-node) can be solved for static stress, natural frequencies, buckling loads, and steady-state temperatures, with mixed materials and cancellable solves. Describe the part as a tetrahedral mesh and call the tetrahedral solvers.
 - `equilibrium`: Static results can be checked for force and moment balance about any point. Run the equilibrium check after a solve to confirm the supports carry the applied loads.
 - `loads`: Spinning, twisting, and bearing loads on tetrahedral meshes convert into equivalent nodal forces. Build them from the rotation axis or bore and apply them as nodal loads.
+- `materials`: structural and solid materials now give their full 3D stiffness directly. Ask the material for its stiffness instead of building it by hand.
 
 ## [0.5.0] - 2026-12-09
 

@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{FemrError, check_finite, check_non_negative, check_positive};
+use crate::material::isotropic_elasticity_matrix;
 
 /// Linear elastic isotropic solid material with thermal conductivity, in SI units.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -45,6 +46,19 @@ impl SolidMaterial {
         check_non_negative(self.density_kg_m3, "density_kg_m3")?;
         check_non_negative(self.thermal_conductivity_w_mk, "thermal_conductivity_w_mk")?;
         Ok(())
+    }
+
+    /// Validates the material, then builds the `6x6` isotropic linear elasticity matrix `D`
+    /// (Pa) in Voigt strain order `[eps_xx, eps_yy, eps_zz, gamma_xy, gamma_yz, gamma_zx]`.
+    ///
+    /// Uses the same formula as [`crate::MaterialKind::elasticity_matrix`] for an isotropic
+    /// material with the same `E` and `nu`.
+    pub fn elasticity_matrix(&self) -> Result<[[f64; 6]; 6], FemrError> {
+        self.validate()?;
+        Ok(isotropic_elasticity_matrix(
+            self.elastic_modulus_pa,
+            self.poisson_ratio,
+        ))
     }
 }
 
@@ -269,6 +283,7 @@ pub struct SurfaceHeatFlux {
 mod tests {
     use super::{SolidMaterial, TetElements, TetMesh, TetOrder, sorted_edge_key};
     use crate::error::FemrError;
+    use crate::material::MaterialKind;
 
     #[test]
     fn solid_material_bounds_and_mesh_topology() -> Result<(), FemrError> {
@@ -291,6 +306,25 @@ mod tests {
         assert!(mesh.edge_midside_lookup().is_empty());
         assert!(TetMesh::new(nodes, TetElements::Tet4(vec![[0, 1, 2, 4]])).is_err());
         assert_eq!(sorted_edge_key(5, 2), (2, 5));
+        Ok(())
+    }
+
+    #[test]
+    fn solid_material_elasticity_matches_material_kind() -> Result<(), FemrError> {
+        let steel = SolidMaterial::steel();
+        let kind = MaterialKind::Isotropic {
+            elastic_modulus_pa: steel.elastic_modulus_pa,
+            poisson_ratio: steel.poisson_ratio,
+            density_kg_m3: steel.density_kg_m3,
+            thermal_coeff_per_k: 0.0,
+        };
+        assert_eq!(steel.elasticity_matrix()?, kind.elasticity_matrix()?);
+
+        let bad = SolidMaterial {
+            elastic_modulus_pa: -1.0,
+            ..steel
+        };
+        assert!(bad.elasticity_matrix().is_err());
         Ok(())
     }
 }
