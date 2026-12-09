@@ -141,6 +141,23 @@ impl Node {
     }
 }
 
+/// Plate bending theory used by a [`ElementKind::Shell3`] triangular flat shell.
+///
+/// Both formulations use a constant-strain triangle (CST) membrane and the same consistent mass;
+/// they differ in plate bending and drilling stabilization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TriShellFormulation {
+    /// Discrete Kirchhoff Triangle (DKT) thin-plate bending. Neglects transverse shear, so it
+    /// suits thin shells (small thickness-to-span ratio). Drilling is a diagonal penalty
+    /// `1e-4 * E * t * A` on each local `rz`, uncoupled from the in-plane displacements.
+    Dkt,
+    /// Mindlin-Reissner bending with MITC3 assumed transverse shear and Hughes-Brezzi
+    /// continuum-spin drilling stabilization (`alpha = 1e-4`). Captures transverse shear
+    /// deformation, so it suits moderately thick shells. On coarse meshes of thin plates it is
+    /// stiffer than `Dkt`.
+    Mitc3,
+}
+
 /// Supported 3D finite element formulations and topology.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum ElementKind {
@@ -167,6 +184,17 @@ pub enum ElementKind {
         /// Material identifier.
         material: MaterialId,
     },
+    /// 3-node flat triangular shell element (6 DOFs per node) with a selectable bending theory.
+    Shell3 {
+        /// Corner node identifiers `[n0, n1, n2]`, counter-clockwise about the positive normal.
+        nodes: [NodeId; 3],
+        /// Shell thickness section identifier.
+        section: SectionId,
+        /// Material identifier.
+        material: MaterialId,
+        /// Plate bending formulation.
+        formulation: TriShellFormulation,
+    },
     /// 8-node trilinear hexahedral 3D continuum solid element.
     Hex8 {
         /// Corner node identifiers `[n0..n7]` in standard isoparametric order.
@@ -183,6 +211,7 @@ impl ElementKind {
         match self {
             Self::Beam2 { nodes, .. } => nodes,
             Self::Shell4 { nodes, .. } => nodes,
+            Self::Shell3 { nodes, .. } => nodes,
             Self::Hex8 { nodes, .. } => nodes,
         }
     }
@@ -193,6 +222,7 @@ impl ElementKind {
         match *self {
             Self::Beam2 { material, .. }
             | Self::Shell4 { material, .. }
+            | Self::Shell3 { material, .. }
             | Self::Hex8 { material, .. } => material,
         }
     }
@@ -201,7 +231,9 @@ impl ElementKind {
     #[must_use]
     pub const fn section_id(&self) -> Option<SectionId> {
         match *self {
-            Self::Beam2 { section, .. } | Self::Shell4 { section, .. } => Some(section),
+            Self::Beam2 { section, .. }
+            | Self::Shell4 { section, .. }
+            | Self::Shell3 { section, .. } => Some(section),
             Self::Hex8 { .. } => None,
         }
     }
@@ -210,7 +242,7 @@ impl ElementKind {
     #[must_use]
     pub const fn uses_rotations(&self) -> bool {
         match *self {
-            Self::Beam2 { .. } | Self::Shell4 { .. } => true,
+            Self::Beam2 { .. } | Self::Shell4 { .. } | Self::Shell3 { .. } => true,
             Self::Hex8 { .. } => false,
         }
     }
@@ -607,6 +639,28 @@ impl StructuralModel {
                 ];
                 validate_shell4_geometry(element.id, coords)
             }
+            ElementKind::Shell3 {
+                nodes: [n0, n1, n2],
+                section,
+                ..
+            } => {
+                let sec = self
+                    .sections
+                    .get(&section)
+                    .ok_or(FemrError::SectionNotFound(section))?;
+                if !matches!(sec.kind, SectionKind::Shell(_)) {
+                    return Err(FemrError::InvalidParameter(format!(
+                        "Shell3 element {} references non-shell section {}",
+                        element.id, section
+                    )));
+                }
+                let coords = [
+                    self.node_coords(n0)?,
+                    self.node_coords(n1)?,
+                    self.node_coords(n2)?,
+                ];
+                validate_shell3_geometry(element.id, coords)
+            }
             ElementKind::Hex8 {
                 nodes: [n0, n1, n2, n3, n4, n5, n6, n7],
                 ..
@@ -773,6 +827,26 @@ fn validate_shell4_geometry(id: ElementId, pts: [[f64; 3]; 4]) -> Result<(), Fem
     Ok(())
 }
 
+fn validate_shell3_geometry(id: ElementId, pts: [[f64; 3]; 3]) -> Result<(), FemrError> {
+    let [p0, p1, p2] = pts;
+    let e01 = sub3(p1, p0);
+    let e02 = sub3(p2, p0);
+    let l01 = norm3(e01);
+    let l02 = norm3(e02);
+    if l01 <= GEOM_LEN_TOL || l02 <= GEOM_LEN_TOL || norm3(sub3(p2, p1)) <= GEOM_LEN_TOL {
+        return Err(FemrError::DegenerateGeometry(format!(
+            "Shell3 element {id} has a zero-length edge"
+        )));
+    }
+    let sin_angle = norm3(cross3(e01, e02)) / (l01 * l02);
+    if sin_angle <= GEOM_SIN_TOL {
+        return Err(FemrError::DegenerateGeometry(format!(
+            "Shell3 element {id} has collinear vertices"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_hex8_geometry(id: ElementId, pts: [[f64; 3]; 8]) -> Result<(), FemrError> {
     let [p0, p1, p2, p3, p4, p5, p6, p7] = pts;
     let vecs = [
@@ -840,7 +914,7 @@ fn validate_hex8_geometry(id: ElementId, pts: [[f64; 3]; 8]) -> Result<(), FemrE
 mod tests {
     use super::{
         BeamDistributedLoad, DofMask, Element, ElementKind, LoadCase, LoadCombination, NodalLoad,
-        Node, StructuralModel,
+        Node, StructuralModel, TriShellFormulation,
     };
     use crate::error::FemrError;
     use crate::ids::{ElementId, LoadCaseId, MaterialId, NodeId, SectionId};
@@ -1208,6 +1282,63 @@ mod tests {
             model.validate(),
             Err(FemrError::LoadCaseNotFound(LoadCaseId(42)))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn shell3_validation_rejects_bad_section_and_collinear_nodes() -> Result<(), FemrError> {
+        let mut model = StructuralModel::new();
+        model.add_material(Material::steel_s355(MaterialId(1)))?;
+        model.add_section(Section::shell(SectionId(1), "Plate", 0.01)?)?;
+        model.add_section(Section::beam(
+            SectionId(2),
+            "Rect",
+            BeamSection::rectangular(0.2, 0.3)?,
+        )?)?;
+        for (id, c) in [
+            (1, [0.0, 0.0, 0.0]),
+            (2, [1.0, 0.0, 0.0]),
+            (3, [0.0, 1.0, 0.0]),
+            (4, [2.0, 0.0, 0.0]),
+        ] {
+            model.add_node(Node::new(NodeId(id), c))?;
+        }
+        let tri = |nodes: [u32; 3], section: u32, formulation| {
+            Element::new(
+                ElementId(1),
+                ElementKind::Shell3 {
+                    nodes: nodes.map(NodeId),
+                    section: SectionId(section),
+                    material: MaterialId(1),
+                    formulation,
+                },
+            )
+        };
+
+        model.add_element(tri([1, 2, 4], 1, TriShellFormulation::Dkt))?;
+        assert!(matches!(
+            model.validate(),
+            Err(FemrError::DegenerateGeometry(_))
+        ));
+
+        model.elements.clear();
+        model.add_element(tri([1, 2, 3], 2, TriShellFormulation::Mitc3))?;
+        assert!(matches!(
+            model.validate(),
+            Err(FemrError::InvalidParameter(_))
+        ));
+
+        for formulation in [TriShellFormulation::Dkt, TriShellFormulation::Mitc3] {
+            model.elements.clear();
+            model.add_element(tri([1, 2, 3], 1, formulation))?;
+            model.validate()?;
+            assert_eq!(model.dof_count(), 18);
+            let json = model.to_json()?;
+            assert_eq!(
+                StructuralModel::from_json_str(&json)?.elements,
+                model.elements
+            );
+        }
         Ok(())
     }
 }

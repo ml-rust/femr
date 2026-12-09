@@ -13,7 +13,7 @@ pub use ids::{ElementId, LoadCaseId, MaterialId, NodeId, SectionId};
 pub use material::{Material, MaterialKind};
 pub use model::{
     BeamDistributedLoad, DofMap, DofMask, Element, ElementKind, LoadCase, LoadCombination,
-    NodalLoad, Node, StructuralModel,
+    NodalLoad, Node, StructuralModel, TriShellFormulation,
 };
 pub use section::{BeamSection, Section, SectionKind, ShellSection};
 pub use solid::{

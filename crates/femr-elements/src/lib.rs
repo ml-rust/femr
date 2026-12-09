@@ -1,7 +1,8 @@
 //! 3D structural finite element formulations: 2-node Euler-Bernoulli and Timoshenko
 //! beam-columns (12x12 elastic, geometric stiffness, and consistent/lumped mass), 4-node
-//! Mindlin-Reissner MITC4 shells (24x24 bending, membrane, and drilling), and 8-node
-//! hexahedral 3D solids (24x24), and 4-node linear and 10-node quadratic tetrahedral solids.
+//! Mindlin-Reissner MITC4 shells (24x24 bending, membrane, and drilling), 3-node DKT and MITC3
+//! triangular shells (18x18), 8-node hexahedral 3D solids (24x24), and 4-node linear and
+//! 10-node quadratic tetrahedral solids.
 
 #![forbid(unsafe_code)]
 
@@ -10,6 +11,7 @@ mod math;
 mod test_support;
 
 pub mod beam;
+pub mod dkt;
 pub mod geometric;
 pub mod laminate;
 pub mod mass;
@@ -18,10 +20,15 @@ pub mod mitc4;
 pub mod shell;
 pub mod solid;
 pub mod tet;
+pub mod tri_shell;
 
 pub use beam::{
     beam_end_forces_local, beam_equivalent_nodal_load_global, beam_equivalent_nodal_load_local,
     beam_global_stiffness, beam_local_frame, beam_local_stiffness,
+};
+pub use dkt::{
+    dkt_local_frame, dkt_shell_global_mass, dkt_shell_global_stiffness,
+    dkt_shell_uniform_pressure_load_global,
 };
 pub use geometric::{beam_geometric_stiffness_local, beam_global_geometric_stiffness};
 pub use laminate::{LaminateAbd, LaminatePly, LaminateSection, compute_abd_matrix};
@@ -48,3 +55,4 @@ pub use tet::{
     tet10_shape, tet10_stiffness, tet10_volume, tri3_load_weights, tri3_surface_mass,
     tri6_load_weights, tri6_surface_mass, von_mises_stress,
 };
+pub use tri_shell::{tri_shell_global_mass, tri_shell_global_stiffness};

@@ -5,13 +5,13 @@ use std::collections::BTreeMap;
 
 use femr_core::{
     BeamSection, ElementId, ElementKind, FemrError, LoadCase, Material, MaterialId, NodeId,
-    SectionId, SectionKind, ShellSection, StructuralModel,
+    SectionId, SectionKind, ShellSection, StructuralModel, TriShellFormulation,
 };
 use femr_elements::{
     beam_end_forces_local, beam_equivalent_nodal_load_global, beam_equivalent_nodal_load_local,
     beam_global_geometric_stiffness, beam_global_mass, beam_global_stiffness, beam_local_frame,
     beam_lumped_mass_local, hex8_consistent_mass, hex8_stiffness, shell4_global_mass,
-    shell4_global_stiffness,
+    shell4_global_stiffness, tri_shell_global_mass, tri_shell_global_stiffness,
 };
 use numr::dtype::DType;
 use numr::runtime::Runtime;
@@ -489,6 +489,17 @@ pub fn assemble_stiffness(
                 let dofs = shell4_dof_indices(dof_map, nodes)?;
                 scatter_element_matrix(&mut k_global, n_dof, &dofs, &k_el);
             }
+            ElementKind::Shell3 {
+                nodes,
+                section,
+                material,
+                formulation,
+            } => {
+                let k_el =
+                    shell3_stiffness(model, element.id, nodes, section, material, formulation)?;
+                let dofs = shell3_dof_indices(dof_map, nodes)?;
+                scatter_element_matrix(&mut k_global, n_dof, &dofs, &k_el);
+            }
             ElementKind::Hex8 { nodes, material } => {
                 let coords = [
                     node_coords(model, nodes[0])?,
@@ -560,6 +571,11 @@ pub fn assemble_mass(
                     MassFormulation::Lumped => lump_mass_hrz(&m_cons, 6),
                 };
                 let dofs = shell4_dof_indices(dof_map, nodes)?;
+                scatter_element_matrix(&mut m_global, n_dof, &dofs, &m_el);
+            }
+            ElementKind::Shell3 { nodes, section, .. } => {
+                let m_el = shell3_mass(model, element.id, nodes, section, rho, formulation)?;
+                let dofs = shell3_dof_indices(dof_map, nodes)?;
                 scatter_element_matrix(&mut m_global, n_dof, &dofs, &m_el);
             }
             ElementKind::Hex8 { nodes, .. } => {
@@ -682,6 +698,17 @@ pub fn assemble_stiffness_csr(
                 let dofs = shell4_dof_indices(dof_map, nodes)?;
                 builder.scatter_element(&dofs, &k_el);
             }
+            ElementKind::Shell3 {
+                nodes,
+                section,
+                material,
+                formulation,
+            } => {
+                let k_el =
+                    shell3_stiffness(model, element.id, nodes, section, material, formulation)?;
+                let dofs = shell3_dof_indices(dof_map, nodes)?;
+                builder.scatter_element(&dofs, &k_el);
+            }
             ElementKind::Hex8 { nodes, material } => {
                 let coords = [
                     node_coords(model, nodes[0])?,
@@ -753,6 +780,11 @@ pub fn assemble_mass_csr(
                     MassFormulation::Lumped => lump_mass_hrz(&m_cons, 6),
                 };
                 let dofs = shell4_dof_indices(dof_map, nodes)?;
+                builder.scatter_element(&dofs, &m_el);
+            }
+            ElementKind::Shell3 { nodes, section, .. } => {
+                let m_el = shell3_mass(model, element.id, nodes, section, rho, formulation)?;
+                let dofs = shell3_dof_indices(dof_map, nodes)?;
                 builder.scatter_element(&dofs, &m_el);
             }
             ElementKind::Hex8 { nodes, .. } => {
@@ -1084,7 +1116,7 @@ fn get_shell_section(
     match &sec.kind {
         SectionKind::Shell(shell) => Ok(shell),
         _ => Err(FemrError::InvalidParameter(format!(
-            "Shell4 element {elem_id} references non-shell section {id}"
+            "shell element {elem_id} references non-shell section {id}"
         ))),
     }
 }
@@ -1103,6 +1135,57 @@ fn shell4_dof_indices(
     nodes: [NodeId; 4],
 ) -> Result<[usize; 24], FemrError> {
     let mut out = [0_usize; 24];
+    for (local_n, &nid) in nodes.iter().enumerate() {
+        let d = dof_map.node_dofs(nid)?;
+        out[6 * local_n..6 * local_n + 6].copy_from_slice(&d);
+    }
+    Ok(out)
+}
+
+fn shell3_coords(model: &StructuralModel, nodes: [NodeId; 3]) -> Result<[[f64; 3]; 3], FemrError> {
+    Ok([
+        node_coords(model, nodes[0])?,
+        node_coords(model, nodes[1])?,
+        node_coords(model, nodes[2])?,
+    ])
+}
+
+fn shell3_stiffness(
+    model: &StructuralModel,
+    elem_id: ElementId,
+    nodes: [NodeId; 3],
+    section: SectionId,
+    material: MaterialId,
+    formulation: TriShellFormulation,
+) -> Result<[[f64; 18]; 18], FemrError> {
+    let coords = shell3_coords(model, nodes)?;
+    let mat = get_material(model, material)?;
+    let shell_sec = get_shell_section(model, section, elem_id)?;
+    tri_shell_global_stiffness(coords, shell_sec, mat, formulation)
+}
+
+fn shell3_mass(
+    model: &StructuralModel,
+    elem_id: ElementId,
+    nodes: [NodeId; 3],
+    section: SectionId,
+    rho: f64,
+    formulation: MassFormulation,
+) -> Result<[[f64; 18]; 18], FemrError> {
+    let coords = shell3_coords(model, nodes)?;
+    let shell_sec = get_shell_section(model, section, elem_id)?;
+    let m_cons = tri_shell_global_mass(coords, shell_sec, rho)?;
+    Ok(match formulation {
+        MassFormulation::Consistent => m_cons,
+        MassFormulation::Lumped => lump_mass_hrz(&m_cons, 6),
+    })
+}
+
+fn shell3_dof_indices(
+    dof_map: &GlobalDofMap,
+    nodes: [NodeId; 3],
+) -> Result<[usize; 18], FemrError> {
+    let mut out = [0_usize; 18];
     for (local_n, &nid) in nodes.iter().enumerate() {
         let d = dof_map.node_dofs(nid)?;
         out[6 * local_n..6 * local_n + 6].copy_from_slice(&d);

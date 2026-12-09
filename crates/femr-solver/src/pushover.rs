@@ -10,6 +10,7 @@ use femr_core::{
 };
 use femr_elements::{
     beam_global_stiffness, beam_local_frame, hex8_stiffness, shell4_global_stiffness,
+    tri_shell_global_stiffness,
 };
 
 use crate::assembly::GlobalDofMap;
@@ -819,6 +820,10 @@ enum ElasticElement {
         dofs: [usize; 24],
         k_global: [[f64; 24]; 24],
     },
+    Shell3 {
+        dofs: [usize; 18],
+        k_global: [[f64; 18]; 18],
+    },
     Hex {
         dofs: [usize; 24],
         k_global: [[f64; 24]; 24],
@@ -870,6 +875,9 @@ fn assemble_tangent_and_internal(
                 scatter_elastic(&mut csr, &mut f_int_full, free_map, &u_full, dofs, k_global);
             }
             ElasticElement::Shell { dofs, k_global } | ElasticElement::Hex { dofs, k_global } => {
+                scatter_elastic(&mut csr, &mut f_int_full, free_map, &u_full, dofs, k_global);
+            }
+            ElasticElement::Shell3 { dofs, k_global } => {
                 scatter_elastic(&mut csr, &mut f_int_full, free_map, &u_full, dofs, k_global);
             }
         }
@@ -1281,6 +1289,38 @@ fn build_pushover_elements(
                 let k_global = shell4_global_stiffness(coords, shell_sec, mat)?;
                 let dofs = shell4_dofs(dof_map, nodes)?;
                 elastic_elements.push(ElasticElement::Shell { dofs, k_global });
+            }
+            ElementKind::Shell3 {
+                nodes,
+                section,
+                material,
+                formulation,
+            } => {
+                let coords = [
+                    node_coords(model, nodes[0])?,
+                    node_coords(model, nodes[1])?,
+                    node_coords(model, nodes[2])?,
+                ];
+                let mat = model
+                    .materials
+                    .get(&material)
+                    .ok_or(FemrError::MaterialNotFound(material))?;
+                let sec = model
+                    .sections
+                    .get(&section)
+                    .ok_or(FemrError::SectionNotFound(section))?;
+                let SectionKind::Shell(ref shell_sec) = sec.kind else {
+                    return Err(FemrError::InvalidParameter(format!(
+                        "element {} references non-shell section {section}",
+                        element.id
+                    )));
+                };
+                let k_global = tri_shell_global_stiffness(coords, shell_sec, mat, formulation)?;
+                let mut dofs = [0_usize; 18];
+                for (k, &nid) in nodes.iter().enumerate() {
+                    dofs[6 * k..6 * k + 6].copy_from_slice(&dof_map.node_dofs(nid)?);
+                }
+                elastic_elements.push(ElasticElement::Shell3 { dofs, k_global });
             }
             ElementKind::Hex8 { nodes, material } => {
                 let coords = [
