@@ -7,6 +7,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-09
+
+### Added
+
+- `femr-solver`: add EC8 Type 1/2 and ASCE 7-22 modal response-spectrum CQC/SRSS combination (`response_spectrum`) and displacement-controlled inelastic plastic-hinge pushover with event-to-event sub-stepping, step halving, and EC8 Annex B N2 performance point (`pushover`).
+- `femr-design`: add Meyerhof/EC7 shallow footing bearing, right-hand-rule biaxial eccentricity, sliding/overturning, EC2/ACI 318 punching shear, and rigid-cap pile group design checks (`foundation`).
+
 ## [0.4.0] - 2026-12-08
 
 ### Added
