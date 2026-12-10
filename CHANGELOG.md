@@ -7,6 +7,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-10
+
 ### Changed
 
 - `errors`: Solves that fail at run time, such as non-convergence, a backend error, or no positive eigenvalues, now return `FemrError::SolverFailure` instead of `InvalidParameter`. Match the new variant where you handled these as `InvalidParameter`; exhaustive matches on `FemrError` also need a wildcard arm now.
