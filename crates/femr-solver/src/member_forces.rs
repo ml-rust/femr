@@ -48,6 +48,23 @@ pub struct BeamSpanMoments {
     pub moment_z_max_abs_nm: f64,
 }
 
+/// Signed bending moment and peak shear envelopes along a `Beam2` element (`N*m`, `N`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BeamSpanEnvelope {
+    /// Maximum algebraic bending moment `max_x M_y(x)` in N*m (sagging positive).
+    pub moment_y_max_nm: f64,
+    /// Minimum algebraic bending moment `min_x M_y(x)` in N*m (hogging negative).
+    pub moment_y_min_nm: f64,
+    /// Maximum algebraic bending moment `max_x M_z(x)` in N*m.
+    pub moment_z_max_nm: f64,
+    /// Minimum algebraic bending moment `min_x M_z(x)` in N*m.
+    pub moment_z_min_nm: f64,
+    /// Peak absolute shear force `max_x |V_y(x)|` in N.
+    pub shear_y_max_abs_n: f64,
+    /// Peak absolute shear force `max_x |V_z(x)|` in N.
+    pub shear_z_max_abs_n: f64,
+}
+
 /// Returns the total uniform local line load `[qx, qy, qz]` (`N/m`) on Beam2 `element`: the sum
 /// of its `load_case.beam_loads` plus its self-weight under `load_case.gravity_m_s2`.
 ///
@@ -100,6 +117,27 @@ pub fn beam_station_forces(
     })
 }
 
+/// Returns `(min_m, max_m)` (`N*m`) over `0 <= x <= length_m` for
+/// `M(x) = m1 + v1 * x + q * x^2 / 2`.
+///
+/// Evaluates both ends (`m1`, `m2`, `M(L)`) and the closed-form interior critical point
+/// `x = -v1 / q` when `|q| > 1e-12` and `0 < x < length_m`.
+pub fn span_moment_extremes(m1: f64, m2: f64, v1: f64, q: f64, length_m: f64) -> (f64, f64) {
+    let eval = |x: f64| m1 + v1 * x + 0.5 * q * x * x;
+    let ml = eval(length_m);
+    let mut min_m = m1.min(m2).min(ml);
+    let mut max_m = m1.max(m2).max(ml);
+    if q.abs() > CRITICAL_POINT_MIN_LOAD {
+        let x_crit = -v1 / q;
+        if x_crit > 0.0 && x_crit < length_m {
+            let m_crit = eval(x_crit);
+            min_m = min_m.min(m_crit);
+            max_m = max_m.max(m_crit);
+        }
+    }
+    (min_m, max_m)
+}
+
 /// Returns `max |M(x)|` (`N*m`) over `0 <= x <= length_m` for `M(x) = m_start + v * x + q x^2 / 2`.
 ///
 /// Evaluates both ends (`|m_start|`, `|m_end|`, `|M(L)|`) and the closed-form critical point
@@ -121,15 +159,9 @@ pub fn max_abs_span_moment(
             "beam length must be finite and > 0, got {length_m}"
         )));
     }
-    let eval = |x: f64| (m_start_nm + shear_start_n * x + 0.5 * q_n_per_m * x * x).abs();
-    let mut best = m_start_nm.abs().max(m_end_nm.abs()).max(eval(length_m));
-    if q_n_per_m.abs() > CRITICAL_POINT_MIN_LOAD {
-        let x_crit = -shear_start_n / q_n_per_m;
-        if x_crit > 0.0 && x_crit < length_m {
-            best = best.max(eval(x_crit));
-        }
-    }
-    Ok(best)
+    let (min_m, max_m) =
+        span_moment_extremes(m_start_nm, m_end_nm, shear_start_n, q_n_per_m, length_m);
+    Ok(min_m.abs().max(max_m.abs()))
 }
 
 impl StaticSolution {
@@ -159,11 +191,41 @@ impl StaticSolution {
         load_case: &LoadCase,
         element: ElementId,
     ) -> Result<BeamSpanMoments, FemrError> {
+        let env = self.beam_span_envelope(model, load_case, element)?;
+        Ok(BeamSpanMoments {
+            moment_y_max_abs_nm: env.moment_y_max_nm.abs().max(env.moment_y_min_nm.abs()),
+            moment_z_max_abs_nm: env.moment_z_max_nm.abs().max(env.moment_z_min_nm.abs()),
+        })
+    }
+
+    /// Returns the signed bending moment and peak shear envelopes of Beam2 `element` in both
+    /// local planes, using the closed-form critical point of each quadratic moment diagram
+    /// ([`span_moment_extremes`]).
+    ///
+    /// `model` and `load_case` must be the ones this solution was solved from.
+    pub fn beam_span_envelope(
+        &self,
+        model: &StructuralModel,
+        load_case: &LoadCase,
+        element: ElementId,
+    ) -> Result<BeamSpanEnvelope, FemrError> {
         let (length_m, q) = beam_geometry_and_load(model, load_case, element)?;
         let f = self.beam_end_force(element)?;
-        Ok(BeamSpanMoments {
-            moment_y_max_abs_nm: max_abs_span_moment(f[4], f[10], f[2], q[2], length_m)?,
-            moment_z_max_abs_nm: max_abs_span_moment(f[5], f[11], -f[1], -q[1], length_m)?,
+        check_all_finite(&f, "beam end forces")?;
+        check_all_finite(&q, "beam local line load")?;
+        let (moment_y_min_nm, moment_y_max_nm) =
+            span_moment_extremes(f[4], -f[10], f[2], q[2], length_m);
+        let (moment_z_min_nm, moment_z_max_nm) =
+            span_moment_extremes(-f[5], f[11], f[1], q[1], length_m);
+        let shear_y_max_abs_n = f[1].abs().max((f[1] + q[1] * length_m).abs());
+        let shear_z_max_abs_n = f[2].abs().max((f[2] + q[2] * length_m).abs());
+        Ok(BeamSpanEnvelope {
+            moment_y_max_nm,
+            moment_y_min_nm,
+            moment_z_max_nm,
+            moment_z_min_nm,
+            shear_y_max_abs_n,
+            shear_z_max_abs_n,
         })
     }
 

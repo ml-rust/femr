@@ -376,3 +376,79 @@ fn member_chord_drift_ratio_column_and_horizontal_member() -> Result<(), FemrErr
     ));
     Ok(())
 }
+
+#[test]
+fn beam_span_envelope_simply_supported_udl() -> Result<(), FemrError> {
+    let span_m = 6.0_f64;
+    let w_n_per_m = 12_000.0_f64;
+    let model = beam_model(
+        BeamSection::rectangular(0.30, 0.50)?,
+        &[
+            (1, [0.0, 0.0, 0.0], mask(true, true, true, true)),
+            (2, [span_m, 0.0, 0.0], mask(false, true, true, false)),
+        ],
+        &[(1, 1, 2)],
+    )?;
+    let mut lc = LoadCase::new(LoadCaseId(1), "UDL");
+    lc.beam_loads.push(BeamDistributedLoad {
+        element: ElementId(1),
+        local_force_n_per_m: [0.0, 0.0, -w_n_per_m],
+    });
+    let sol = solve_static_cpu(&model, &lc, &SolverConfig::default())?;
+
+    let m_expected = w_n_per_m * span_m * span_m / 8.0;
+    let v_expected = 0.5 * w_n_per_m * span_m;
+    let env = sol.beam_span_envelope(&model, &lc, ElementId(1))?;
+    let peaks = sol.beam_span_moments(&model, &lc, ElementId(1))?;
+
+    assert!((env.moment_y_max_nm - m_expected).abs() / m_expected < 1.0e-9);
+    assert!(env.moment_y_min_nm.abs() < 1.0e-6);
+    assert!((env.shear_z_max_abs_n - v_expected).abs() / v_expected < 1.0e-9);
+    assert!(env.shear_y_max_abs_n < 1.0e-6);
+    assert_eq!(
+        peaks.moment_y_max_abs_nm,
+        env.moment_y_max_nm.abs().max(env.moment_y_min_nm.abs())
+    );
+    assert_eq!(
+        peaks.moment_z_max_abs_nm,
+        env.moment_z_max_nm.abs().max(env.moment_z_min_nm.abs())
+    );
+    Ok(())
+}
+
+#[test]
+fn beam_span_envelope_fixed_fixed_udl_hogging_and_sagging() -> Result<(), FemrError> {
+    let span_m = 6.0_f64;
+    let w_n_per_m = 12_000.0_f64;
+    let model = beam_model(
+        BeamSection::rectangular(0.30, 0.50)?,
+        &[
+            (1, [0.0, 0.0, 0.0], DofMask::fixed()),
+            (2, [span_m, 0.0, 0.0], DofMask::fixed()),
+        ],
+        &[(1, 1, 2)],
+    )?;
+    let mut lc = LoadCase::new(LoadCaseId(1), "FixedUDL");
+    lc.beam_loads.push(BeamDistributedLoad {
+        element: ElementId(1),
+        local_force_n_per_m: [0.0, 0.0, -w_n_per_m],
+    });
+    let sol = solve_static_cpu(&model, &lc, &SolverConfig::default())?;
+
+    let m_hog_expected = -w_n_per_m * span_m * span_m / 12.0;
+    let m_sag_expected = w_n_per_m * span_m * span_m / 24.0;
+    let v_expected = 0.5 * w_n_per_m * span_m;
+    let env = sol.beam_span_envelope(&model, &lc, ElementId(1))?;
+    let peaks = sol.beam_span_moments(&model, &lc, ElementId(1))?;
+
+    assert!(env.moment_y_min_nm < 0.0, "support moment must be hogging");
+    assert!(env.moment_y_max_nm > 0.0, "midspan moment must be sagging");
+    assert!((env.moment_y_min_nm - m_hog_expected).abs() / m_hog_expected.abs() < 1.0e-9);
+    assert!((env.moment_y_max_nm - m_sag_expected).abs() / m_sag_expected < 1.0e-9);
+    assert!((env.shear_z_max_abs_n - v_expected).abs() / v_expected < 1.0e-9);
+    assert_eq!(
+        peaks.moment_y_max_abs_nm,
+        env.moment_y_max_nm.abs().max(env.moment_y_min_nm.abs())
+    );
+    Ok(())
+}
