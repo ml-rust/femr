@@ -95,6 +95,7 @@ jobs:
 
           for crate in \
             femr-core \
+            femr-material \
             femr-elements \
             femr-solver \
             femr-design \
