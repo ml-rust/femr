@@ -7,6 +7,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-10
+
 ### Added
 
 - `results`: Static solutions expose signed bending moment envelopes (max sagging and min hogging) and peak absolute shear forces along `Beam2` elements via `StaticSolution::beam_span_envelope` and `span_moment_extremes`. Use these when checks need separate positive and negative moment demands or peak shear.
@@ -68,5 +70,6 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `workspace`: initial pure-Rust 3D structural FEA workspace (`femr-core`, `femr-elements`, `femr-solver`, `femr-design`, `femr`).
 
-[Unreleased]: https://github.com/ml-rust/femr/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/ml-rust/femr/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/ml-rust/femr/compare/v0.6.0...v0.6.1
 [0.2.0]: https://github.com/ml-rust/femr/releases/tag/v0.2.0
