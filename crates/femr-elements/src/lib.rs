@@ -48,12 +48,13 @@ pub use solid::{
     hex8_shape_ref, hex8_stiffness, hex8_stiffness_bbar, hex8_volume,
 };
 pub use tet::{
-    tet_accumulate_bt_d_b_upper, tet_duffy36, tet_gauss4, tet_min_scaled_jacobian,
-    tet_signed_volume6, tet_strain_displacement_matrix, tet4_conductance,
+    TriSurfaceQuadPoint, tet_accumulate_bt_d_b_upper, tet_duffy36, tet_gauss4,
+    tet_min_scaled_jacobian, tet_signed_volume6, tet_strain_displacement_matrix, tet4_conductance,
     tet4_scalar_geometric_stiffness, tet4_scalar_mass, tet4_shape_gradients, tet4_stiffness,
     tet4_stress, tet10_conductance, tet10_extrapolate_nodal_stresses, tet10_gauss_stresses,
     tet10_jacobian, tet10_min_gauss_det_j, tet10_scalar_geometric_stiffness, tet10_scalar_mass,
     tet10_shape, tet10_stiffness, tet10_volume, tri3_load_weights, tri3_surface_mass,
-    tri6_load_weights, tri6_surface_mass, von_mises_stress,
+    tri3_surface_quadrature, tri6_load_weights, tri6_surface_mass, tri6_surface_quadrature,
+    von_mises_stress,
 };
 pub use tri_shell::{tri_shell_global_mass, tri_shell_global_stiffness};

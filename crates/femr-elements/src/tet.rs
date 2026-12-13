@@ -524,58 +524,152 @@ pub fn tri6_surface_mass(x6: &[[f64; 3]; 6]) -> [[f64; 6]; 6] {
     m
 }
 
-/// 9-point collapsed Gauss-Legendre rule of a 6-node triangle: per point the shape values
-/// `phi_a` and the area element `dA` (`m^2`), exact to degree 5 on flat triangles.
-fn tri6_quadrature(x6: &[[f64; 3]; 6]) -> [([f64; 6], f64); 9] {
+/// Surface quadrature point on a 3-node (`N = 3`) or 6-node (`N = 6`) boundary triangle.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TriSurfaceQuadPoint<const N: usize> {
+    /// Shape function values `[N_0, ..., N_{N-1}]` at the quadrature point.
+    pub shape: [f64; N],
+    /// Global 3D coordinates `[x, y, z]` in meters.
+    pub position: [f64; 3],
+    /// Unit outward normal `[nx, ny, nz]` following `(p1 - p0) x (p2 - p0)`.
+    pub normal: [f64; 3],
+    /// Differential surface area weight `dA` in `m^2`.
+    pub area_weight: f64,
+}
+
+fn gl3_collapsed_points() -> [([f64; 3], f64); 9] {
     let s35 = (3.0_f64 / 5.0).sqrt();
     let gl_x = [0.5 - 0.5 * s35, 0.5, 0.5 + 0.5 * s35];
     let gl_w = [5.0 / 18.0, 8.0 / 18.0, 5.0 / 18.0];
-
-    let mut out = [([0.0_f64; 6], 0.0_f64); 9];
+    let mut out = [([0.0_f64; 3], 0.0_f64); 9];
     let mut q = 0usize;
     for (&u, &wu) in gl_x.iter().zip(gl_w.iter()) {
         let xi = 1.0 - u;
         for (&v, &wv) in gl_x.iter().zip(gl_w.iter()) {
             let eta = u * v;
             let zeta = u * (1.0 - v);
-            let l = [zeta, xi, eta];
-            let phi = [
-                l[0] * (2.0 * l[0] - 1.0),
-                l[1] * (2.0 * l[1] - 1.0),
-                l[2] * (2.0 * l[2] - 1.0),
-                4.0 * l[0] * l[1],
-                4.0 * l[1] * l[2],
-                4.0 * l[2] * l[0],
-            ];
-            let dphi_dxi = [
-                -(4.0 * l[0] - 1.0),
-                4.0 * l[1] - 1.0,
-                0.0,
-                4.0 * (l[0] - l[1]),
-                4.0 * l[2],
-                -4.0 * l[2],
-            ];
-            let dphi_deta = [
-                -(4.0 * l[0] - 1.0),
-                0.0,
-                4.0 * l[2] - 1.0,
-                -4.0 * l[1],
-                4.0 * l[1],
-                4.0 * (l[0] - l[2]),
-            ];
-
-            let mut t_xi = [0.0_f64; 3];
-            let mut t_eta = [0.0_f64; 3];
-            for a in 0..6 {
-                for dim in 0..3 {
-                    t_xi[dim] += x6[a][dim] * dphi_dxi[a];
-                    t_eta[dim] += x6[a][dim] * dphi_deta[a];
-                }
-            }
-            let da = norm3(cross3(t_xi, t_eta)) * (wu * wv * u);
-            out[q] = (phi, da);
+            out[q] = ([zeta, xi, eta], wu * wv * u);
             q += 1;
         }
+    }
+    out
+}
+
+/// 9-point collapsed Gauss-Legendre surface quadrature on a flat 3-node triangle (`Tri3`),
+/// exact to degree 5.
+pub fn tri3_surface_quadrature(
+    p0: [f64; 3],
+    p1: [f64; 3],
+    p2: [f64; 3],
+) -> Result<[TriSurfaceQuadPoint<3>; 9], FemrError> {
+    let e1 = sub3(p1, p0);
+    let e2 = sub3(p2, p0);
+    let n_vec = cross3(e1, e2);
+    let n_norm = norm3(n_vec);
+    if !n_norm.is_finite() || n_norm <= 1e-30 {
+        return Err(FemrError::DegenerateGeometry(
+            "degenerate zero-area boundary triangle in Tri3 surface quadrature".to_string(),
+        ));
+    }
+    let normal = scale3(n_vec, n_norm.recip());
+    let mut out = [TriSurfaceQuadPoint {
+        shape: [0.0; 3],
+        position: [0.0; 3],
+        normal,
+        area_weight: 0.0,
+    }; 9];
+    for (q, (l, w)) in gl3_collapsed_points().into_iter().enumerate() {
+        let position = [
+            l[0] * p0[0] + l[1] * p1[0] + l[2] * p2[0],
+            l[0] * p0[1] + l[1] * p1[1] + l[2] * p2[1],
+            l[0] * p0[2] + l[1] * p1[2] + l[2] * p2[2],
+        ];
+        out[q] = TriSurfaceQuadPoint {
+            shape: l,
+            position,
+            normal,
+            area_weight: n_norm * w,
+        };
+    }
+    Ok(out)
+}
+
+fn tri6_eval_at(x6: &[[f64; 3]; 6], l: [f64; 3]) -> ([f64; 6], [f64; 3], [f64; 3], [f64; 3]) {
+    let phi = [
+        l[0] * (2.0 * l[0] - 1.0),
+        l[1] * (2.0 * l[1] - 1.0),
+        l[2] * (2.0 * l[2] - 1.0),
+        4.0 * l[0] * l[1],
+        4.0 * l[1] * l[2],
+        4.0 * l[2] * l[0],
+    ];
+    let dphi_dxi = [
+        -(4.0 * l[0] - 1.0),
+        4.0 * l[1] - 1.0,
+        0.0,
+        4.0 * (l[0] - l[1]),
+        4.0 * l[2],
+        -4.0 * l[2],
+    ];
+    let dphi_deta = [
+        -(4.0 * l[0] - 1.0),
+        0.0,
+        4.0 * l[2] - 1.0,
+        -4.0 * l[1],
+        4.0 * l[1],
+        4.0 * (l[0] - l[2]),
+    ];
+
+    let mut position = [0.0_f64; 3];
+    let mut t_xi = [0.0_f64; 3];
+    let mut t_eta = [0.0_f64; 3];
+    for a in 0..6 {
+        for dim in 0..3 {
+            position[dim] += x6[a][dim] * phi[a];
+            t_xi[dim] += x6[a][dim] * dphi_dxi[a];
+            t_eta[dim] += x6[a][dim] * dphi_deta[a];
+        }
+    }
+    (phi, position, t_xi, t_eta)
+}
+
+/// 9-point collapsed Gauss-Legendre surface quadrature on a quadratic 6-node triangle (`Tri6`:
+/// corners, then midsides `(0,1)`, `(1,2)`, `(2,0)`), exact to degree 5 on flat triangles.
+pub fn tri6_surface_quadrature(
+    x6: &[[f64; 3]; 6],
+) -> Result<[TriSurfaceQuadPoint<6>; 9], FemrError> {
+    let mut out = [TriSurfaceQuadPoint {
+        shape: [0.0; 6],
+        position: [0.0; 3],
+        normal: [0.0; 3],
+        area_weight: 0.0,
+    }; 9];
+    for (q, (l, w)) in gl3_collapsed_points().into_iter().enumerate() {
+        let (phi, position, t_xi, t_eta) = tri6_eval_at(x6, l);
+        let n_vec = cross3(t_xi, t_eta);
+        let n_norm = norm3(n_vec);
+        if !n_norm.is_finite() || n_norm <= 1e-30 {
+            return Err(FemrError::DegenerateGeometry(
+                "degenerate zero-area boundary triangle in Tri6 surface quadrature".to_string(),
+            ));
+        }
+        out[q] = TriSurfaceQuadPoint {
+            shape: phi,
+            position,
+            normal: scale3(n_vec, n_norm.recip()),
+            area_weight: n_norm * w,
+        };
+    }
+    Ok(out)
+}
+
+/// 9-point collapsed Gauss-Legendre rule of a 6-node triangle: per point the shape values
+/// `phi_a` and the area element `dA` (`m^2`), exact to degree 5 on flat triangles.
+fn tri6_quadrature(x6: &[[f64; 3]; 6]) -> [([f64; 6], f64); 9] {
+    let mut out = [([0.0_f64; 6], 0.0_f64); 9];
+    for (q, (l, w)) in gl3_collapsed_points().into_iter().enumerate() {
+        let (phi, _, t_xi, t_eta) = tri6_eval_at(x6, l);
+        out[q] = (phi, norm3(cross3(t_xi, t_eta)) * w);
     }
     out
 }

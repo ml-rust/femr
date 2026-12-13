@@ -19,6 +19,8 @@ pub use model::{
 pub use oracle::InsideOracle;
 pub use section::{BeamSection, Section, SectionKind, ShellSection};
 pub use solid::{
-    FixedTemperature, SolidMaterial, SolidNodalLoad, SolidSupport, SurfaceConvection,
-    SurfaceHeatFlux, SurfaceTraction, TetElements, TetMesh, TetOrder, sorted_edge_key,
+    FixedTemperature, LinearMpc, LocalFrame, LocalSupport, MpcDof, MpcTerm, PilotNode,
+    SolidMaterial, SolidNodalLoad, SolidSupport, SurfaceConvection, SurfaceHeatFlux,
+    SurfaceTraction, SurfaceTractionField, TetElements, TetMesh, TetOrder, TractionFieldKind,
+    WinklerSupport, sorted_edge_key,
 };

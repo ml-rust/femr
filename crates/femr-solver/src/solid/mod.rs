@@ -23,9 +23,9 @@ pub mod thermal;
 pub mod thermoelastic;
 
 pub use assembly::{
-    assemble_tet_conductance_csr, assemble_tet_geometric_stiffness_csr,
-    assemble_tet_heat_flux_vector, assemble_tet_load_vector, assemble_tet_mass_csr,
-    assemble_tet_stiffness_csr,
+    assemble_tet_all_load_vector, assemble_tet_conductance_csr,
+    assemble_tet_geometric_stiffness_csr, assemble_tet_heat_flux_vector, assemble_tet_load_vector,
+    assemble_tet_mass_csr, assemble_tet_stiffness_csr, assemble_tet_winkler_stiffness_csr,
 };
 pub use contact::{
     BoltPreloadConfig, BoltPreloadSolution, BoltResult, BoltSpec, ContactIterationRecord,
@@ -38,7 +38,10 @@ pub use elasticity::{TetElasticity, TetOrientations};
 pub use fcm::{FcmBoundaryCondition, FcmCellClass, FcmConfig, FcmSolution, solve_fcm_static};
 pub use linear::SparsePreconditioner;
 pub use loads::{
-    build_bearing_nodal_loads, build_centrifugal_nodal_loads, build_torque_nodal_loads,
+    BearingProfile, RbeCoupling, RemoteForceRbe, build_bearing_nodal_loads,
+    build_bearing_nodal_loads_consistent, build_centrifugal_nodal_loads, build_gravity_nodal_loads,
+    build_remote_force_rbe, build_rotational_body_loads, build_torque_nodal_loads,
+    build_torque_nodal_loads_consistent,
 };
 pub use nonlinear::{
     LineSearch, LoadStepSummary, NewtonConfig, NewtonSolution, NonlinearProblem,
@@ -50,12 +53,12 @@ pub use plastic::{
     solve_tet_elastoplastic,
 };
 pub use problem::{
-    TetMaterials, TetMeshQuality, TetStructuralProblem, TetThermalProblem, check_tet_supports,
-    tet_mesh_quality,
+    StaticSolidProblem, TetMaterials, TetMeshQuality, TetStructuralProblem, TetThermalProblem,
+    check_tet_constraints, check_tet_supports, tet_mesh_quality,
 };
 pub use static_solve::{
-    StaticLinearSolver, TetStaticConfig, TetStaticSolution, solve_tet_static,
-    tet_reaction_equilibrium,
+    StaticLinearSolver, StaticSolidSolution, TetStaticConfig, TetStaticSolution,
+    solve_static_solid, solve_tet_static, tet_reaction_equilibrium,
 };
 pub use stress::{TetStressField, recover_tet_stresses};
 pub use thermal::{TetThermalSolution, solve_tet_thermal};

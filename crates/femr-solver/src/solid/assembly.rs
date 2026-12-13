@@ -5,19 +5,24 @@ use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
 
 use femr_core::{
-    FemrError, SolidNodalLoad, SurfaceConvection, SurfaceHeatFlux, SurfaceTraction, TetElements,
-    TetMesh, sorted_edge_key,
+    FemrError, SolidNodalLoad, SurfaceConvection, SurfaceHeatFlux, SurfaceTraction,
+    SurfaceTractionField, TetElements, TetMesh, TractionFieldKind, WinklerSupport, sorted_edge_key,
 };
 use femr_elements::{
     tet4_conductance, tet4_scalar_geometric_stiffness, tet4_scalar_mass, tet4_stiffness,
     tet10_conductance, tet10_scalar_geometric_stiffness, tet10_scalar_mass, tet10_stiffness,
-    tri3_load_weights, tri3_surface_mass, tri6_load_weights, tri6_surface_mass,
+    tri3_load_weights, tri3_surface_mass, tri3_surface_quadrature, tri6_load_weights,
+    tri6_surface_mass, tri6_surface_quadrature,
 };
 
 use crate::options::check_cancelled;
 use crate::solid::csr::TripletCsrBuilder;
 use crate::solid::elasticity::ElementStiffness;
-use crate::solid::problem::{ResolvedMaterials, TetMaterials, validate_mesh};
+use crate::solid::problem::{
+    NodalRotation, ResolvedMaterials, TetMaterials, validate_mesh, validate_traction_fields,
+    validate_winkler_supports,
+};
+use crate::solid::vec3::{add3, cross3, dot3, norm3, scale3, sub3};
 use crate::sparse::SparseCsrMatrix;
 
 pub(crate) fn coords4(nodes: &[[f64; 3]], e: &[usize; 4]) -> [[f64; 3]; 4] {
@@ -249,8 +254,176 @@ pub(crate) fn resolve_face(mids: &BTreeMap<(usize, usize), usize>, tri: [usize; 
     }
 }
 
-fn coords6(nodes: &[[f64; 3]], f: &[usize; 6]) -> [[f64; 3]; 6] {
+pub(crate) fn coords6(nodes: &[[f64; 3]], f: &[usize; 6]) -> [[f64; 3]; 6] {
     f.map(|ni| nodes[ni])
+}
+
+/// Evaluates `3x3` Winkler Robin stiffness density `k_n n n^T + k_t (I - n n^T)` at unit normal `n`.
+#[inline]
+fn winkler_robin_tensor(n: [f64; 3], k_n: f64, k_t: f64) -> [[f64; 3]; 3] {
+    let diff = k_n - k_t;
+    let mut k = [[0.0_f64; 3]; 3];
+    for r in 0..3 {
+        for c in 0..3 {
+            let mut val = diff * n[r] * n[c];
+            if r == c {
+                val += k_t;
+            }
+            k[r][c] = val;
+        }
+    }
+    k
+}
+
+/// Assembles the symmetric `3n x 3n` Winkler elastic foundation stiffness matrix `K_w`
+/// (`int_Gamma N^T (k_n n n^T + k_t (I - n n^T)) N dA`) for validated `winkler_supports`.
+pub(crate) fn assemble_winkler_stiffness(
+    mesh: &TetMesh,
+    winkler_supports: &[WinklerSupport],
+) -> Result<SparseCsrMatrix, FemrError> {
+    let n_dof = mesh.nodes.len() * 3;
+    let mut builder = TripletCsrBuilder::new(n_dof, n_dof);
+    if winkler_supports.is_empty() {
+        return Ok(builder.build());
+    }
+    let mids = mesh.edge_midside_lookup();
+    for w in winkler_supports {
+        let k_n = w.k_n_n_m3;
+        let k_t = w.k_t_n_m3;
+        if k_n == 0.0 && k_t == 0.0 {
+            continue;
+        }
+        for &tri in &w.triangles {
+            match resolve_face(&mids, tri) {
+                FaceNodes::Tri3(t) => {
+                    let p0 = mesh.nodes[t[0]];
+                    let p1 = mesh.nodes[t[1]];
+                    let p2 = mesh.nodes[t[2]];
+                    let n_vec = cross3(sub3(p1, p0), sub3(p2, p0));
+                    let n_norm = norm3(n_vec);
+                    if !n_norm.is_finite() || n_norm <= 1e-30 {
+                        return Err(FemrError::DegenerateGeometry(
+                            "degenerate zero-area triangle in Winkler support".to_string(),
+                        ));
+                    }
+                    let n_hat = scale3(n_vec, n_norm.recip());
+                    let k_rob = winkler_robin_tensor(n_hat, k_n, k_t);
+                    let m3 = tri3_surface_mass(p0, p1, p2);
+                    for (a, &na) in t.iter().enumerate() {
+                        for (b, &nb) in t.iter().enumerate() {
+                            let mab = m3[a][b];
+                            for (r, k_row) in k_rob.iter().enumerate() {
+                                for (c, &k_rc) in k_row.iter().enumerate() {
+                                    builder.add(3 * na + r, 3 * nb + c, mab * k_rc);
+                                }
+                            }
+                        }
+                    }
+                }
+                FaceNodes::Tri6(n6) => {
+                    let qps = tri6_surface_quadrature(&coords6(&mesh.nodes, &n6))?;
+                    for qp in qps {
+                        let k_rob = winkler_robin_tensor(qp.normal, k_n, k_t);
+                        for (a, &na) in n6.iter().enumerate() {
+                            let wa = qp.area_weight * qp.shape[a];
+                            for (b, &nb) in n6.iter().enumerate() {
+                                let w_ab = wa * qp.shape[b];
+                                for (r, k_row) in k_rob.iter().enumerate() {
+                                    for (c, &k_rc) in k_row.iter().enumerate() {
+                                        builder.add(3 * na + r, 3 * nb + c, w_ab * k_rc);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(builder.build())
+}
+
+/// Applies per-node orthogonal rotations `Q^T K Q` (`u_global = Q u_local`) to a `3n x 3n` CSR
+/// matrix.
+pub(crate) fn rotate_stiffness_csr(
+    k: &SparseCsrMatrix,
+    rotations: &[NodalRotation],
+) -> SparseCsrMatrix {
+    if !rotations.iter().any(|r| r.is_rotated) {
+        return k.clone();
+    }
+    let n_nodes = rotations.len();
+    let n_dof = n_nodes * 3;
+    let mut builder = TripletCsrBuilder::new(n_dof, n_dof);
+    let mut blocks: BTreeMap<usize, [[f64; 3]; 3]> = BTreeMap::new();
+
+    for (ni, rot_i) in rotations.iter().enumerate() {
+        blocks.clear();
+        for r in 0..3 {
+            let g_row = 3 * ni + r;
+            for idx in k.row_ptrs[g_row]..k.row_ptrs[g_row + 1] {
+                let g_col = k.col_indices[idx];
+                let nj = g_col / 3;
+                let c = g_col % 3;
+                let entry = blocks.entry(nj).or_insert([[0.0_f64; 3]; 3]);
+                entry[r][c] += k.values[idx];
+            }
+        }
+        for (nj, block) in &blocks {
+            let rot_j = &rotations[*nj];
+            let transformed = if !rot_i.is_rotated && !rot_j.is_rotated {
+                *block
+            } else {
+                let mut temp = [[0.0_f64; 3]; 3];
+                if rot_j.is_rotated {
+                    for r in 0..3 {
+                        for b in 0..3 {
+                            temp[r][b] = block[r][0] * rot_j.q[0][b]
+                                + block[r][1] * rot_j.q[1][b]
+                                + block[r][2] * rot_j.q[2][b];
+                        }
+                    }
+                } else {
+                    temp = *block;
+                }
+                if rot_i.is_rotated {
+                    let mut out = [[0.0_f64; 3]; 3];
+                    for a in 0..3 {
+                        for b in 0..3 {
+                            out[a][b] = rot_i.q[0][a] * temp[0][b]
+                                + rot_i.q[1][a] * temp[1][b]
+                                + rot_i.q[2][a] * temp[2][b];
+                        }
+                    }
+                    out
+                } else {
+                    temp
+                }
+            };
+            for (r, row) in transformed.iter().enumerate() {
+                for (c, &val) in row.iter().enumerate() {
+                    builder.add(3 * ni + r, 3 * nj + c, val);
+                }
+            }
+        }
+    }
+    builder.build()
+}
+
+/// Rotates a global `3n` force vector into nodal local frames (`f_local = Q^T f_global`).
+pub(crate) fn rotate_load_vector(f_global: &[f64], rotations: &[NodalRotation]) -> Vec<f64> {
+    let mut f_local = f_global.to_vec();
+    for (ni, rot) in rotations.iter().enumerate() {
+        if !rot.is_rotated {
+            continue;
+        }
+        let base = 3 * ni;
+        let fg = [f_global[base], f_global[base + 1], f_global[base + 2]];
+        for a in 0..3 {
+            f_local[base + a] = rot.q[0][a] * fg[0] + rot.q[1][a] * fg[1] + rot.q[2][a] * fg[2];
+        }
+    }
+    f_local
 }
 
 /// Consistent surface mass `int(N_a N_b) dA` (`m^2`) of a resolved boundary face, padded to
@@ -396,10 +569,109 @@ fn add_weighted<const D: usize>(
     }
 }
 
+fn add_quadrature_traction<const N: usize>(
+    nodes: &[usize; N],
+    shape: &[f64; N],
+    area_weight: f64,
+    traction: [f64; 3],
+    rhs: &mut [f64],
+) {
+    for (&phi, &ni) in shape.iter().zip(nodes.iter()) {
+        let w = area_weight * phi;
+        let base = 3 * ni;
+        rhs[base] += w * traction[0];
+        rhs[base + 1] += w * traction[1];
+        rhs[base + 2] += w * traction[2];
+    }
+}
+
+fn integrate_face_field<const N: usize>(
+    nodes: &[usize; N],
+    qps: &[femr_elements::TriSurfaceQuadPoint<N>],
+    field: &TractionFieldKind,
+    rhs: &mut [f64],
+) {
+    match field {
+        TractionFieldKind::UniformNormal { pressure_pa } => {
+            for qp in qps {
+                add_quadrature_traction(
+                    nodes,
+                    &qp.shape,
+                    qp.area_weight,
+                    scale3(qp.normal, -*pressure_pa),
+                    rhs,
+                );
+            }
+        }
+        TractionFieldKind::Hydrostatic {
+            p0_pa,
+            ref_point_m,
+            fluid_density_kg_m3,
+            gravity_m_s2,
+            compressive_only,
+        } => {
+            for qp in qps {
+                let mut p = *p0_pa
+                    + *fluid_density_kg_m3 * dot3(*gravity_m_s2, sub3(qp.position, *ref_point_m));
+                if *compressive_only && p < 0.0 {
+                    p = 0.0;
+                }
+                add_quadrature_traction(
+                    nodes,
+                    &qp.shape,
+                    qp.area_weight,
+                    scale3(qp.normal, -p),
+                    rhs,
+                );
+            }
+        }
+        TractionFieldKind::Spatial { nodal_traction_pa } => {
+            let t_nodes = nodes.map(|ni| nodal_traction_pa.get(&ni).copied().unwrap_or([0.0; 3]));
+            for qp in qps {
+                let mut t_q = [0.0_f64; 3];
+                for (&phi, &tn) in qp.shape.iter().zip(t_nodes.iter()) {
+                    t_q = add3(t_q, scale3(tn, phi));
+                }
+                add_quadrature_traction(nodes, &qp.shape, qp.area_weight, t_q, rhs);
+            }
+        }
+    }
+}
+
+fn integrate_traction_field_triangle(
+    mesh: &TetMesh,
+    mids: &BTreeMap<(usize, usize), usize>,
+    tri: [usize; 3],
+    field: &TractionFieldKind,
+    rhs: &mut [f64],
+) -> Result<(), FemrError> {
+    match resolve_face(mids, tri) {
+        FaceNodes::Tri6(n6) => {
+            let qps = tri6_surface_quadrature(&coords6(&mesh.nodes, &n6))?;
+            integrate_face_field(&n6, &qps, field, rhs);
+        }
+        FaceNodes::Tri3(t) => {
+            let qps =
+                tri3_surface_quadrature(mesh.nodes[t[0]], mesh.nodes[t[1]], mesh.nodes[t[2]])?;
+            integrate_face_field(&t, &qps, field, rhs);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn assemble_loads(
     mesh: &TetMesh,
     loads: &[SolidNodalLoad],
     tractions: &[SurfaceTraction],
+) -> Result<Vec<f64>, FemrError> {
+    assemble_all_loads(mesh, loads, tractions, &[])
+}
+
+pub(crate) fn assemble_all_loads(
+    mesh: &TetMesh,
+    loads: &[SolidNodalLoad],
+    tractions: &[SurfaceTraction],
+    traction_fields: &[SurfaceTractionField],
 ) -> Result<Vec<f64>, FemrError> {
     let n_nodes = mesh.nodes.len();
     let mut f_global = vec![0.0_f64; n_nodes * 3];
@@ -435,6 +707,15 @@ pub(crate) fn assemble_loads(
                 ));
             }
             integrate_triangle_load(mesh, &mids, tri, traction.traction_pa, &mut f_global);
+        }
+    }
+
+    if !traction_fields.is_empty() {
+        validate_traction_fields(n_nodes, traction_fields)?;
+        for field in traction_fields {
+            for &tri in &field.triangles {
+                integrate_traction_field_triangle(mesh, &mids, tri, &field.field, &mut f_global)?;
+            }
         }
     }
     Ok(f_global)
@@ -507,6 +788,17 @@ pub fn assemble_tet_conductance_csr(
     assemble_conductance(mesh, &mats, None)
 }
 
+/// Assembles the global `3n x 3n` symmetric Winkler elastic foundation stiffness matrix (`N/m`)
+/// over boundary triangles.
+pub fn assemble_tet_winkler_stiffness_csr(
+    mesh: &TetMesh,
+    winkler_supports: &[WinklerSupport],
+) -> Result<SparseCsrMatrix, FemrError> {
+    mesh.validate_topology()?;
+    validate_winkler_supports(mesh, winkler_supports)?;
+    assemble_winkler_stiffness(mesh, winkler_supports)
+}
+
 /// Assembles the global `3n` consistent force vector (`N`) from nodal loads and surface
 /// tractions.
 pub fn assemble_tet_load_vector(
@@ -516,6 +808,18 @@ pub fn assemble_tet_load_vector(
 ) -> Result<Vec<f64>, FemrError> {
     mesh.validate_topology()?;
     assemble_loads(mesh, nodal_loads, tractions)
+}
+
+/// Assembles the global `3n` consistent force vector (`N`) from nodal loads, uniform surface
+/// tractions, and spatially varying / normal-following traction fields.
+pub fn assemble_tet_all_load_vector(
+    mesh: &TetMesh,
+    nodal_loads: &[SolidNodalLoad],
+    tractions: &[SurfaceTraction],
+    traction_fields: &[SurfaceTractionField],
+) -> Result<Vec<f64>, FemrError> {
+    mesh.validate_topology()?;
+    assemble_all_loads(mesh, nodal_loads, tractions, traction_fields)
 }
 
 /// Assembles the global `n` consistent heat input vector (`W`) from surface heat fluxes.

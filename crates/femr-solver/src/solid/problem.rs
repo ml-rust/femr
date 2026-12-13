@@ -2,13 +2,16 @@
 //! validation (including geometric rigid-body restraint checks).
 
 use femr_core::{
-    FemrError, FixedTemperature, SolidMaterial, SolidNodalLoad, SolidSupport, SurfaceConvection,
-    SurfaceHeatFlux, SurfaceTraction, TetElements, TetMesh,
+    FemrError, FixedTemperature, LinearMpc, LocalFrame, LocalSupport, MpcDof, PilotNode,
+    SolidMaterial, SolidNodalLoad, SolidSupport, SurfaceConvection, SurfaceHeatFlux,
+    SurfaceTraction, SurfaceTractionField, TetElements, TetMesh, TractionFieldKind, WinklerSupport,
 };
 use femr_elements::{tet_min_scaled_jacobian, tet_signed_volume6, tet10_min_gauss_det_j};
 
 use crate::solid::elasticity::ElementStiffness;
-use crate::solid::vec3::{norm3, scale3, sub3};
+use crate::solid::vec3::{
+    add3, cross3, dot3, norm3, normalize3, scale3, sub3, sym3_eigen_desc, triad_from_e0,
+};
 
 /// Material assignment for the elements of a tetrahedral mesh.
 ///
@@ -180,6 +183,105 @@ impl<'a, M> TetStructuralProblem<'a, M> {
     #[must_use]
     pub fn with_materials(mut self, materials: TetMaterials<'a, M>) -> Self {
         self.materials = materials;
+        self
+    }
+}
+
+/// Extended tetrahedral structural problem supporting global supports, rotated local-frame
+/// supports ([`LocalSupport`]), Winkler elastic foundations ([`WinklerSupport`]), linear
+/// multipoint constraints ([`LinearMpc`]) with auxiliary 6-DOF pilot nodes ([`PilotNode`]),
+/// concentrated nodal loads, uniform tractions, and spatially varying/normal-following traction
+/// fields ([`SurfaceTractionField`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StaticSolidProblem<'a, M = SolidMaterial> {
+    /// Base tetrahedral structural problem (mesh, materials, global supports, nodal loads,
+    /// uniform tractions).
+    pub base: TetStructuralProblem<'a, M>,
+    /// Local-frame displacement supports (planar roller/symmetry, cylindrical pin, local Cartesian).
+    pub local_supports: &'a [LocalSupport],
+    /// Elastic foundation (Winkler Robin spring) boundary supports.
+    pub winkler_supports: &'a [WinklerSupport],
+    /// Linear multipoint constraint equations (`Rbe2`, `Rbe3`, tie MPCs).
+    pub mpcs: &'a [LinearMpc],
+    /// Auxiliary 6-DOF pilot nodes referenced by `mpcs`.
+    pub pilots: &'a [PilotNode],
+    /// Normal-following or spatially varying surface traction fields.
+    pub traction_fields: &'a [SurfaceTractionField],
+}
+
+impl<'a, M> StaticSolidProblem<'a, M> {
+    /// Creates an unloaded single-material extended problem with no supports or MPCs.
+    #[must_use]
+    pub const fn new(mesh: &'a TetMesh, material: &'a M) -> Self {
+        Self::from_structural(TetStructuralProblem::new(mesh, material, &[]))
+    }
+
+    /// Wraps an existing [`TetStructuralProblem`] with empty extended constraint and traction
+    /// slices.
+    #[must_use]
+    pub const fn from_structural(base: TetStructuralProblem<'a, M>) -> Self {
+        Self {
+            base,
+            local_supports: &[],
+            winkler_supports: &[],
+            mpcs: &[],
+            pilots: &[],
+            traction_fields: &[],
+        }
+    }
+
+    /// Sets global axis displacement supports.
+    #[must_use]
+    pub fn with_supports(mut self, supports: &'a [SolidSupport]) -> Self {
+        self.base.supports = supports;
+        self
+    }
+
+    /// Sets local-frame displacement supports.
+    #[must_use]
+    pub fn with_local_supports(mut self, local_supports: &'a [LocalSupport]) -> Self {
+        self.local_supports = local_supports;
+        self
+    }
+
+    /// Sets Winkler elastic foundation supports.
+    #[must_use]
+    pub fn with_winkler_supports(mut self, winkler_supports: &'a [WinklerSupport]) -> Self {
+        self.winkler_supports = winkler_supports;
+        self
+    }
+
+    /// Sets linear multipoint constraints and auxiliary 6-DOF pilot nodes.
+    #[must_use]
+    pub fn with_mpcs(mut self, mpcs: &'a [LinearMpc], pilots: &'a [PilotNode]) -> Self {
+        self.mpcs = mpcs;
+        self.pilots = pilots;
+        self
+    }
+
+    /// Sets concentrated nodal loads and uniform surface tractions.
+    #[must_use]
+    pub fn with_loads(
+        mut self,
+        nodal_loads: &'a [SolidNodalLoad],
+        tractions: &'a [SurfaceTraction],
+    ) -> Self {
+        self.base.nodal_loads = nodal_loads;
+        self.base.tractions = tractions;
+        self
+    }
+
+    /// Sets normal-following and spatially varying surface traction fields.
+    #[must_use]
+    pub fn with_traction_fields(mut self, traction_fields: &'a [SurfaceTractionField]) -> Self {
+        self.traction_fields = traction_fields;
+        self
+    }
+
+    /// Sets a per-element material assignment.
+    #[must_use]
+    pub fn with_materials(mut self, materials: TetMaterials<'a, M>) -> Self {
+        self.base.materials = materials;
         self
     }
 }
@@ -505,19 +607,487 @@ pub fn check_tet_supports(num_nodes: usize, supports: &[SolidSupport]) -> Result
     Ok(())
 }
 
+/// Per-node orthonormal rotation `Q = [e0, e1, e2]` (`u_global = Q u_local`) and local
+/// constraint mask after `3 x m` SVD/eigendecomposition reduction of overlapping supports.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct NodalRotation {
+    /// Orthonormal basis matrix `Q` (`Q[global_row][local_col]`).
+    pub(crate) q: [[f64; 3]; 3],
+    /// `true` when `q != I_3`.
+    pub(crate) is_rotated: bool,
+    /// Restrained local axes `[e0, e1, e2]`.
+    pub(crate) fixed: [bool; 3],
+    /// Prescribed displacements in meters along `[e0, e1, e2]` (or global when `is_rotated == false`).
+    pub(crate) prescribed_m: [f64; 3],
+}
+
+const IDENTITY_3: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+fn resolve_local_frame_at_node(
+    frame: &LocalFrame,
+    node_pos: [f64; 3],
+    fixed_local: [bool; 3],
+    node_idx: usize,
+) -> Result<[[f64; 3]; 3], FemrError> {
+    match *frame {
+        LocalFrame::PlanarNormal { normal } => {
+            let n = normalize3(normal, "LocalFrame::PlanarNormal normal")?;
+            Ok(triad_from_e0(n))
+        }
+        LocalFrame::Cylindrical { origin_m, axis_dir } => {
+            if !origin_m.iter().all(|v| v.is_finite()) {
+                return Err(FemrError::InvalidParameter(
+                    "LocalFrame::Cylindrical origin_m must contain finite coordinates".to_string(),
+                ));
+            }
+            let axis = normalize3(axis_dir, "LocalFrame::Cylindrical axis_dir")?;
+            let p = sub3(node_pos, origin_m);
+            let r_vec = sub3(p, scale3(axis, dot3(p, axis)));
+            let r_norm = norm3(r_vec);
+            let tol = 1e-12 * norm3(p).max(1.0);
+            if r_norm <= tol {
+                if fixed_local[0] || fixed_local[1] {
+                    return Err(FemrError::InvalidParameter(format!(
+                        "cylindrical radial/tangential support at node {node_idx} lies on the cylinder axis"
+                    )));
+                }
+                let [_, e0, e1] = triad_from_e0(axis);
+                return Ok([e0, e1, axis]);
+            }
+            let e_r = scale3(r_vec, r_norm.recip());
+            let e_theta = cross3(axis, e_r);
+            Ok([e_r, e_theta, axis])
+        }
+        LocalFrame::Cartesian { axes } => {
+            let e0 = normalize3(axes[0], "LocalFrame::Cartesian axes[0]")?;
+            let a1 = normalize3(axes[1], "LocalFrame::Cartesian axes[1]")?;
+            let e1_raw = sub3(a1, scale3(e0, dot3(a1, e0)));
+            let e1 = normalize3(e1_raw, "LocalFrame::Cartesian orthogonalized axes[1]")?;
+            let a2 = normalize3(axes[2], "LocalFrame::Cartesian axes[2]")?;
+            let e2_raw = sub3(sub3(a2, scale3(e0, dot3(a2, e0))), scale3(e1, dot3(a2, e1)));
+            let e2 = normalize3(e2_raw, "LocalFrame::Cartesian orthogonalized axes[2]")?;
+            Ok([e0, e1, e2])
+        }
+    }
+}
+
+/// Collects all global (`SolidSupport`) and local (`LocalSupport`) nodal constraints, reducing
+/// overlapping planes/axes at shared nodes via `3 x m` SVD (`C_i C_i^T` eigendecomposition).
+pub(crate) fn collect_nodal_rotations(
+    mesh: &TetMesh,
+    supports: &[SolidSupport],
+    local_supports: &[LocalSupport],
+) -> Result<Vec<NodalRotation>, FemrError> {
+    let n_nodes = mesh.nodes.len();
+    let (solid_fixed, solid_vals) = collect_support_maps(n_nodes, supports)?;
+    for bc in supports {
+        for &p in &bc.prescribed_m {
+            if !p.is_finite() {
+                return Err(FemrError::InvalidParameter(format!(
+                    "non-finite prescribed displacement {p} m"
+                )));
+            }
+        }
+    }
+
+    if local_supports.is_empty() {
+        return Ok(solid_fixed
+            .into_iter()
+            .zip(solid_vals)
+            .map(|(fixed, prescribed_m)| NodalRotation {
+                q: IDENTITY_3,
+                is_rotated: false,
+                fixed,
+                prescribed_m,
+            })
+            .collect());
+    }
+
+    let mut per_node: Vec<Vec<([f64; 3], f64)>> = vec![Vec::new(); n_nodes];
+    for (ni, (flags, vals)) in solid_fixed.iter().zip(solid_vals.iter()).enumerate() {
+        for d in 0..3 {
+            if flags[d] {
+                let mut e = [0.0; 3];
+                e[d] = 1.0;
+                per_node[ni].push((e, vals[d]));
+            }
+        }
+    }
+
+    let mut has_local = vec![false; n_nodes];
+    for lbc in local_supports {
+        for &p in &lbc.prescribed_local_m {
+            if !p.is_finite() {
+                return Err(FemrError::InvalidParameter(format!(
+                    "non-finite local prescribed displacement {p} m"
+                )));
+            }
+        }
+        // Validate frame parameters even if node set is empty.
+        if lbc.nodes.is_empty() {
+            let _ = resolve_local_frame_at_node(&lbc.frame, [1.0, 0.0, 0.0], [false; 3], 0)?;
+            continue;
+        }
+        for &ni in &lbc.nodes {
+            if ni >= n_nodes {
+                return Err(FemrError::InvalidParameter(format!(
+                    "local support references node {ni} >= {n_nodes}"
+                )));
+            }
+            let basis =
+                resolve_local_frame_at_node(&lbc.frame, mesh.nodes[ni], lbc.fixed_local, ni)?;
+            for d in 0..3 {
+                if lbc.fixed_local[d] {
+                    has_local[ni] = true;
+                    per_node[ni].push((basis[d], lbc.prescribed_local_m[d]));
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(n_nodes);
+    for ni in 0..n_nodes {
+        if !has_local[ni] {
+            let flags = solid_fixed[ni];
+            out.push(NodalRotation {
+                q: IDENTITY_3,
+                is_rotated: false,
+                fixed: flags,
+                prescribed_m: solid_vals[ni],
+            });
+            continue;
+        }
+        let cons = &per_node[ni];
+        if cons.is_empty() {
+            out.push(NodalRotation {
+                q: IDENTITY_3,
+                is_rotated: false,
+                fixed: [false; 3],
+                prescribed_m: [0.0; 3],
+            });
+            continue;
+        }
+
+        // Form 3x3 C C^T and right-hand side C d.
+        let mut g = [[0.0_f64; 3]; 3];
+        let mut rhs = [0.0_f64; 3];
+        let mut max_d = 0.0_f64;
+        for &(c, d) in cons {
+            max_d = max_d.max(d.abs());
+            for r in 0..3 {
+                rhs[r] += c[r] * d;
+                for col in 0..3 {
+                    g[r][col] += c[r] * c[col];
+                }
+            }
+        }
+
+        let (evals, vecs) = sym3_eigen_desc(g);
+        let lam_max = evals[0].max(0.0);
+        if lam_max <= 1e-16 {
+            out.push(NodalRotation {
+                q: IDENTITY_3,
+                is_rotated: false,
+                fixed: [false; 3],
+                prescribed_m: [0.0; 3],
+            });
+            continue;
+        }
+
+        let mut rank = 0usize;
+        let mut prescribed_local = [0.0_f64; 3];
+        let mut u_r = [0.0_f64; 3];
+        for j in 0..3 {
+            if evals[j] > 1e-12 * lam_max {
+                rank += 1;
+                let v_j = [vecs[0][j], vecs[1][j], vecs[2][j]];
+                let d_tilde = dot3(v_j, rhs) / evals[j];
+                prescribed_local[j] = d_tilde;
+                u_r = add3(u_r, scale3(v_j, d_tilde));
+            }
+        }
+
+        let conflict_tol = 1e-8 * max_d.max(1.0);
+        for &(c, d) in cons {
+            if (dot3(c, u_r) - d).abs() > conflict_tol {
+                return Err(FemrError::InvalidParameter(format!(
+                    "conflicting displacement constraints at node {ni}"
+                )));
+            }
+        }
+
+        if rank == 3 {
+            out.push(NodalRotation {
+                q: IDENTITY_3,
+                is_rotated: false,
+                fixed: [true; 3],
+                prescribed_m: u_r,
+            });
+        } else {
+            let fixed = [rank >= 1, rank >= 2, false];
+            out.push(NodalRotation {
+                q: vecs,
+                is_rotated: true,
+                fixed,
+                prescribed_m: prescribed_local,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Validates [`WinklerSupport`] parameters, node indices, and triangle areas.
+pub(crate) fn validate_winkler_supports(
+    mesh: &TetMesh,
+    winkler_supports: &[WinklerSupport],
+) -> Result<(), FemrError> {
+    let n_nodes = mesh.nodes.len();
+    for (wi, w) in winkler_supports.iter().enumerate() {
+        if !w.k_n_n_m3.is_finite() || w.k_n_n_m3 < 0.0 {
+            return Err(FemrError::InvalidParameter(format!(
+                "winkler support {wi} k_n_n_m3 must be finite and >= 0, got {}",
+                w.k_n_n_m3
+            )));
+        }
+        if !w.k_t_n_m3.is_finite() || w.k_t_n_m3 < 0.0 {
+            return Err(FemrError::InvalidParameter(format!(
+                "winkler support {wi} k_t_n_m3 must be finite and >= 0, got {}",
+                w.k_t_n_m3
+            )));
+        }
+        for &tri in &w.triangles {
+            if tri.iter().any(|&n| n >= n_nodes) {
+                return Err(FemrError::InvalidParameter(format!(
+                    "winkler support {wi} triangle references out-of-range node"
+                )));
+            }
+            let e1 = sub3(mesh.nodes[tri[1]], mesh.nodes[tri[0]]);
+            let e2 = sub3(mesh.nodes[tri[2]], mesh.nodes[tri[0]]);
+            if norm3(cross3(e1, e2)) <= 1e-30 {
+                return Err(FemrError::DegenerateGeometry(format!(
+                    "winkler support {wi} contains a degenerate zero-area triangle"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates auxiliary 6-DOF pilot nodes and [`LinearMpc`] constraint equations.
+pub(crate) fn validate_mpcs_and_pilots(
+    n_nodes: usize,
+    mpcs: &[LinearMpc],
+    pilots: &[PilotNode],
+) -> Result<(), FemrError> {
+    for (pi, pilot) in pilots.iter().enumerate() {
+        if !pilot.position_m.iter().all(|v| v.is_finite())
+            || !pilot.force_n.iter().all(|v| v.is_finite())
+            || !pilot.moment_nm.iter().all(|v| v.is_finite())
+            || !pilot.prescribed.iter().all(|v| v.is_finite())
+        {
+            return Err(FemrError::InvalidParameter(format!(
+                "pilot node {pi} contains non-finite coordinates, loads, or prescribed values"
+            )));
+        }
+    }
+    for (mi, mpc) in mpcs.iter().enumerate() {
+        if mpc.terms.is_empty() {
+            return Err(FemrError::InvalidParameter(format!(
+                "linear MPC {mi} must contain at least one term"
+            )));
+        }
+        if !mpc.rhs.is_finite() {
+            return Err(FemrError::InvalidParameter(format!(
+                "linear MPC {mi} rhs must be finite, got {}",
+                mpc.rhs
+            )));
+        }
+        let mut any_nonzero = false;
+        for term in &mpc.terms {
+            if !term.coeff.is_finite() {
+                return Err(FemrError::InvalidParameter(format!(
+                    "linear MPC {mi} contains non-finite coefficient {}",
+                    term.coeff
+                )));
+            }
+            if term.coeff != 0.0 {
+                any_nonzero = true;
+            }
+            match term.dof {
+                MpcDof::Node { node, component } => {
+                    if node >= n_nodes {
+                        return Err(FemrError::InvalidParameter(format!(
+                            "linear MPC {mi} references node {node} >= {n_nodes}"
+                        )));
+                    }
+                    if component >= 3 {
+                        return Err(FemrError::InvalidParameter(format!(
+                            "linear MPC {mi} node component {component} must be < 3"
+                        )));
+                    }
+                }
+                MpcDof::Pilot { pilot, component } => {
+                    if pilot >= pilots.len() {
+                        return Err(FemrError::InvalidParameter(format!(
+                            "linear MPC {mi} references pilot {pilot} >= {}",
+                            pilots.len()
+                        )));
+                    }
+                    if component >= 6 {
+                        return Err(FemrError::InvalidParameter(format!(
+                            "linear MPC {mi} pilot component {component} must be < 6"
+                        )));
+                    }
+                }
+            }
+        }
+        if !any_nonzero {
+            return Err(FemrError::InvalidParameter(format!(
+                "linear MPC {mi} has all zero coefficients"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validates [`SurfaceTractionField`] inputs against mesh node bounds.
+pub(crate) fn validate_traction_fields(
+    n_nodes: usize,
+    fields: &[SurfaceTractionField],
+) -> Result<(), FemrError> {
+    for (fi, field) in fields.iter().enumerate() {
+        for &tri in &field.triangles {
+            if tri.iter().any(|&n| n >= n_nodes) {
+                return Err(FemrError::InvalidParameter(format!(
+                    "surface traction field {fi} triangle references out-of-range node"
+                )));
+            }
+        }
+        match &field.field {
+            TractionFieldKind::UniformNormal { pressure_pa } => {
+                if !pressure_pa.is_finite() {
+                    return Err(FemrError::InvalidParameter(format!(
+                        "traction field {fi} pressure_pa must be finite"
+                    )));
+                }
+            }
+            TractionFieldKind::Hydrostatic {
+                p0_pa,
+                ref_point_m,
+                fluid_density_kg_m3,
+                gravity_m_s2,
+                ..
+            } => {
+                if !p0_pa.is_finite()
+                    || !ref_point_m.iter().all(|v| v.is_finite())
+                    || !fluid_density_kg_m3.is_finite()
+                    || *fluid_density_kg_m3 < 0.0
+                    || !gravity_m_s2.iter().all(|v| v.is_finite())
+                {
+                    return Err(FemrError::InvalidParameter(format!(
+                        "traction field {fi} hydrostatic parameters must be finite with density >= 0"
+                    )));
+                }
+            }
+            TractionFieldKind::Spatial { nodal_traction_pa } => {
+                for (&ni, t) in nodal_traction_pa {
+                    if ni >= n_nodes {
+                        return Err(FemrError::InvalidParameter(format!(
+                            "traction field {fi} spatial node {ni} >= {n_nodes}"
+                        )));
+                    }
+                    if !t.iter().all(|v| v.is_finite()) {
+                        return Err(FemrError::InvalidParameter(format!(
+                            "traction field {fi} spatial traction at node {ni} is non-finite"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_dense_gram_spd(dim: usize, gram: &[f64]) -> Result<(), FemrError> {
+    let diag_max = (0..dim).map(|i| gram[i * dim + i]).fold(0.0_f64, f64::max);
+    if !diag_max.is_finite() || diag_max <= 0.0 {
+        return Err(FemrError::InvalidParameter(
+            "geometric rigid-body constraint matrix is zero".to_string(),
+        ));
+    }
+    let mut l_mat = vec![0.0_f64; dim * dim];
+    for i in 0..dim {
+        let mut s = gram[i * dim + i];
+        for k in 0..i {
+            let v = l_mat[i * dim + k];
+            s -= v * v;
+        }
+        if !s.is_finite() || s <= 1e-10 * diag_max {
+            return Err(FemrError::InvalidParameter(
+                "supports leave a rigid-body or pilot mode unrestrained".to_string(),
+            ));
+        }
+        l_mat[i * dim + i] = s.sqrt();
+        for j in (i + 1)..dim {
+            let mut off = gram[j * dim + i];
+            for k in 0..i {
+                off -= l_mat[j * dim + k] * l_mat[i * dim + k];
+            }
+            l_mat[j * dim + i] = off / l_mat[i * dim + i];
+        }
+    }
+    Ok(())
+}
+
+fn add_gram_row(dim: usize, row: &[f64], gram: &mut [f64]) {
+    for (r, &rr) in row.iter().enumerate() {
+        if rr == 0.0 {
+            continue;
+        }
+        let gram_row = &mut gram[r * dim..(r + 1) * dim];
+        for (cell, &rc) in gram_row.iter_mut().zip(row.iter()) {
+            *cell += rr * rc;
+        }
+    }
+}
+
+/// Validates global supports, local-frame supports, Winkler foundations, linear MPCs, and pilot
+/// nodes against `mesh`, checking full rank-`(6 + 6 * n_pilots)` geometric stability.
+pub fn check_tet_constraints(
+    mesh: &TetMesh,
+    supports: &[SolidSupport],
+    local_supports: &[LocalSupport],
+    winkler_supports: &[WinklerSupport],
+    mpcs: &[LinearMpc],
+    pilots: &[PilotNode],
+) -> Result<(), FemrError> {
+    mesh.validate_topology()?;
+    let rotations = collect_nodal_rotations(mesh, supports, local_supports)?;
+    validate_winkler_supports(mesh, winkler_supports)?;
+    validate_mpcs_and_pilots(mesh.nodes.len(), mpcs, pilots)?;
+    check_rigid_body_restraint_with_rotations(mesh, &rotations, winkler_supports, mpcs, pilots)
+}
+
 /// Checks full rank-6 geometric rigid-body restraint of supports using nodal coordinates.
 pub(crate) fn check_rigid_body_restraint(
     mesh: &TetMesh,
     supports: &[SolidSupport],
 ) -> Result<(), FemrError> {
     check_tet_supports(mesh.nodes.len(), supports)?;
-    let (fixed, _) = collect_support_maps(mesh.nodes.len(), supports)?;
+    let rotations = collect_nodal_rotations(mesh, supports, &[])?;
+    check_rigid_body_restraint_with_rotations(mesh, &rotations, &[], &[], &[])
+}
 
+pub(crate) fn check_rigid_body_restraint_with_rotations(
+    mesh: &TetMesh,
+    rotations: &[NodalRotation],
+    winkler_supports: &[WinklerSupport],
+    mpcs: &[LinearMpc],
+    pilots: &[PilotNode],
+) -> Result<(), FemrError> {
     let mut centroid = [0.0_f64; 3];
     for &p in &mesh.nodes {
-        centroid[0] += p[0];
-        centroid[1] += p[1];
-        centroid[2] += p[2];
+        centroid = add3(centroid, p);
     }
     let inv_n = (mesh.nodes.len() as f64).recip();
     centroid = scale3(centroid, inv_n);
@@ -532,52 +1102,99 @@ pub(crate) fn check_rigid_body_restraint(
         1.0
     };
 
-    // Gram matrix G = R^T R of restrained rigid-body rows in dimensionless centered coordinates.
-    let mut gram = [[0.0_f64; 6]; 6];
-    for (ni, flags) in fixed.iter().enumerate() {
+    let dim = 6 + 6 * pilots.len();
+    let mut gram = vec![0.0_f64; dim * dim];
+    let mut row = vec![0.0_f64; dim];
+
+    let push_solid_dir = |ni: usize, dir: [f64; 3], row: &mut [f64], gram: &mut [f64]| {
+        row.fill(0.0);
         let p = scale3(sub3(mesh.nodes[ni], centroid), inv_l);
-        for (d, &is_fixed) in flags.iter().enumerate() {
-            if !is_fixed {
+        let rot = cross3(p, dir);
+        row[0..3].copy_from_slice(&dir);
+        row[3..6].copy_from_slice(&rot);
+        add_gram_row(dim, row, gram);
+    };
+
+    for (ni, rot) in rotations.iter().enumerate() {
+        for d in 0..3 {
+            if !rot.fixed[d] {
                 continue;
             }
-            let row = match d {
-                0 => [1.0, 0.0, 0.0, 0.0, p[2], -p[1]],
-                1 => [0.0, 1.0, 0.0, -p[2], 0.0, p[0]],
-                _ => [0.0, 0.0, 1.0, p[1], -p[0], 0.0],
-            };
-            for (gram_row, &rr) in gram.iter_mut().zip(row.iter()) {
-                for (cell, &rc) in gram_row.iter_mut().zip(row.iter()) {
-                    *cell += rr * rc;
+            let dir = [rot.q[0][d], rot.q[1][d], rot.q[2][d]];
+            push_solid_dir(ni, dir, &mut row, &mut gram);
+        }
+    }
+
+    for w in winkler_supports {
+        if w.k_n_n_m3 <= 0.0 && w.k_t_n_m3 <= 0.0 {
+            continue;
+        }
+        for &tri in &w.triangles {
+            let e1 = sub3(mesh.nodes[tri[1]], mesh.nodes[tri[0]]);
+            let e2 = sub3(mesh.nodes[tri[2]], mesh.nodes[tri[0]]);
+            let n_vec = cross3(e1, e2);
+            let n_norm = norm3(n_vec);
+            if n_norm <= 1e-30 {
+                continue;
+            }
+            let n_hat = scale3(n_vec, n_norm.recip());
+            let [_, t1, t2] = triad_from_e0(n_hat);
+            for &ni in &tri {
+                if w.k_n_n_m3 > 0.0 {
+                    push_solid_dir(ni, n_hat, &mut row, &mut gram);
+                }
+                if w.k_t_n_m3 > 0.0 {
+                    push_solid_dir(ni, t1, &mut row, &mut gram);
+                    push_solid_dir(ni, t2, &mut row, &mut gram);
                 }
             }
         }
     }
 
-    let diag_max = (0..6).map(|i| gram[i][i]).fold(0.0_f64, f64::max);
-    if diag_max <= 0.0 {
-        return Err(FemrError::InvalidParameter(
-            "geometric rigid-body constraint matrix is zero".to_string(),
-        ));
-    }
-    let mut l_mat = [[0.0_f64; 6]; 6];
-    for i in 0..6 {
-        let mut s = gram[i][i];
-        for &k_val in l_mat[i].iter().take(i) {
-            s -= k_val * k_val;
-        }
-        if s <= 1e-10 * diag_max {
-            return Err(FemrError::InvalidParameter(
-                "supports leave a collinear or planar rigid-body mode unrestrained".to_string(),
-            ));
-        }
-        l_mat[i][i] = s.sqrt();
-        for j in (i + 1)..6 {
-            let mut off = gram[j][i];
-            for (&ljk, &lik) in l_mat[j].iter().zip(l_mat[i].iter()).take(i) {
-                off -= ljk * lik;
+    for (pi, pilot) in pilots.iter().enumerate() {
+        for (d, &is_fixed) in pilot.fixed.iter().enumerate() {
+            if is_fixed {
+                row.fill(0.0);
+                row[6 + 6 * pi + d] = 1.0;
+                add_gram_row(dim, &row, &mut gram);
             }
-            l_mat[j][i] = off / l_mat[i][i];
         }
     }
-    Ok(())
+
+    for mpc in mpcs {
+        row.fill(0.0);
+        for term in &mpc.terms {
+            let c = term.coeff;
+            match term.dof {
+                MpcDof::Node { node, component } => {
+                    let p = scale3(sub3(mesh.nodes[node], centroid), inv_l);
+                    let mut dir = [0.0_f64; 3];
+                    dir[component] = c;
+                    let r_cross = cross3(p, dir);
+                    row[component] += c;
+                    row[3] += r_cross[0];
+                    row[4] += r_cross[1];
+                    row[5] += r_cross[2];
+                }
+                MpcDof::Pilot { pilot, component } => {
+                    if component < 3 {
+                        row[6 + 6 * pilot + component] += c;
+                    } else {
+                        // Scale pilot rotation by inv_l to match omega_scaled = L * omega.
+                        row[6 + 6 * pilot + component] += c * inv_l;
+                    }
+                }
+            }
+        }
+        let r_norm = row.iter().map(|v| v * v).sum::<f64>().sqrt();
+        if r_norm > 1e-30 {
+            let inv_r = r_norm.recip();
+            for v in &mut row {
+                *v *= inv_r;
+            }
+            add_gram_row(dim, &row, &mut gram);
+        }
+    }
+
+    check_dense_gram_spd(dim, &gram)
 }

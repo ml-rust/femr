@@ -243,6 +243,161 @@ impl SolidSupport {
     }
 }
 
+/// Local orthonormal coordinate frame used by [`LocalSupport`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum LocalFrame {
+    /// Planar normal frame whose local axis 0 is `normal` (unit vector) and axes 1 and 2 span
+    /// the tangent plane.
+    PlanarNormal {
+        /// Surface normal vector `[nx, ny, nz]` (normalized by the solver).
+        normal: [f64; 3],
+    },
+    /// Cylindrical coordinate frame `[e_r, e_theta, e_z]` evaluated at each node's coordinates
+    /// relative to `(origin_m, axis_dir)`.
+    Cylindrical {
+        /// Point on the cylinder axis `[x, y, z]` in meters.
+        origin_m: [f64; 3],
+        /// Cylinder axis direction `[ax, ay, az]` (normalized by the solver).
+        axis_dir: [f64; 3],
+    },
+    /// Explicit local Cartesian basis `[e1, e2, e3]` expressed in global coordinates.
+    Cartesian {
+        /// Unit basis vectors `[e1, e2, e3]`.
+        axes: [[f64; 3]; 3],
+    },
+}
+
+/// Translational displacement support in a local coordinate frame (roller, symmetry, cylindrical
+/// pin, or rotated prescribed displacement).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LocalSupport {
+    /// Restrained mesh node indices.
+    pub nodes: BTreeSet<usize>,
+    /// Local coordinate frame defining the restrained axes.
+    pub frame: LocalFrame,
+    /// Restrained local axes `[e1, e2, e3]`.
+    pub fixed_local: [bool; 3],
+    /// Prescribed displacements in meters along the local axes for restrained components.
+    pub prescribed_local_m: [f64; 3],
+}
+
+impl LocalSupport {
+    /// Creates a frictionless roller support (`u . normal = 0`) on `nodes`.
+    #[must_use]
+    pub fn roller(nodes: BTreeSet<usize>, normal: [f64; 3]) -> Self {
+        Self {
+            nodes,
+            frame: LocalFrame::PlanarNormal { normal },
+            fixed_local: [true, false, false],
+            prescribed_local_m: [0.0; 3],
+        }
+    }
+
+    /// Creates a symmetry plane support (`u . normal = 0`) on `nodes`.
+    #[must_use]
+    pub fn symmetry(nodes: BTreeSet<usize>, normal: [f64; 3]) -> Self {
+        Self::roller(nodes, normal)
+    }
+
+    /// Creates a cylindrical pin support with independent `[radial, tangential, axial]` toggles.
+    #[must_use]
+    pub fn cylindrical(
+        nodes: BTreeSet<usize>,
+        origin_m: [f64; 3],
+        axis_dir: [f64; 3],
+        fixed_rta: [bool; 3],
+    ) -> Self {
+        Self {
+            nodes,
+            frame: LocalFrame::Cylindrical { origin_m, axis_dir },
+            fixed_local: fixed_rta,
+            prescribed_local_m: [0.0; 3],
+        }
+    }
+}
+
+/// Elastic foundation (Winkler Robin spring) boundary condition applied over boundary corner
+/// triangles.
+///
+/// Adds symmetric surface stiffness `K_w = int_Gamma N^T (k_n n n^T + k_t (I - n n^T)) N dA`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WinklerSupport {
+    /// Corner triangles `[n0, n1, n2]` on the supported surface (`Tet10` midsides resolved from
+    /// the mesh).
+    pub triangles: Vec<[usize; 3]>,
+    /// Normal foundation stiffness `k_n` in `N/m^3` (`>= 0`).
+    pub k_n_n_m3: f64,
+    /// Tangential foundation stiffness `k_t` in `N/m^3` (`>= 0`).
+    pub k_t_n_m3: f64,
+}
+
+/// Degree of freedom referenced by an [`MpcTerm`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum MpcDof {
+    /// Mesh node translational DOF (`component` in `0..3`: `[ux, uy, uz]`).
+    Node {
+        /// Mesh node index (`< mesh.node_count()`).
+        node: usize,
+        /// Translational component (`0..3`).
+        component: usize,
+    },
+    /// Auxiliary 6-DOF pilot node DOF (`component` in `0..6`: `[ux, uy, uz, rx, ry, rz]`).
+    Pilot {
+        /// Pilot node index (`< pilots.len()`).
+        pilot: usize,
+        /// Pilot DOF index (`0..6`).
+        component: usize,
+    },
+}
+
+/// Single linear term `coeff * u[dof]` inside a [`LinearMpc`] equation.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MpcTerm {
+    /// Referenced degree of freedom.
+    pub dof: MpcDof,
+    /// Scalar multiplier on `u[dof]`.
+    pub coeff: f64,
+}
+
+/// Sparse linear multipoint constraint `sum_k coeff_k * u[dof_k] = rhs`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinearMpc {
+    /// Linear terms on the left-hand side.
+    pub terms: Vec<MpcTerm>,
+    /// Right-hand side constant.
+    pub rhs: f64,
+}
+
+/// Auxiliary 6-DOF pilot node (`[ux, uy, uz, rx, ry, rz]`) for remote loads and RBE2/RBE3
+/// multipoint constraints.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PilotNode {
+    /// Reference 3D coordinates `[x, y, z]` in meters.
+    pub position_m: [f64; 3],
+    /// Applied external force `[Fx, Fy, Fz]` in N.
+    pub force_n: [f64; 3],
+    /// Applied external moment `[Mx, My, Mz]` in `N*m` about `position_m`.
+    pub moment_nm: [f64; 3],
+    /// Restrained pilot DOFs `[ux, uy, uz, rx, ry, rz]`.
+    pub fixed: [bool; 6],
+    /// Prescribed pilot displacements/rotations `[m, m, m, rad, rad, rad]`.
+    pub prescribed: [f64; 6],
+}
+
+impl PilotNode {
+    /// Creates an unrestrained pilot node at `position_m` carrying `force_n` and `moment_nm`.
+    #[must_use]
+    pub const fn free(position_m: [f64; 3], force_n: [f64; 3], moment_nm: [f64; 3]) -> Self {
+        Self {
+            position_m,
+            force_n,
+            moment_nm,
+            fixed: [false; 6],
+            prescribed: [0.0; 6],
+        }
+    }
+}
+
 /// Concentrated nodal force applied to a single mesh node.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SolidNodalLoad {
@@ -259,6 +414,47 @@ pub struct SurfaceTraction {
     pub triangles: Vec<[usize; 3]>,
     /// Traction vector `[tx, ty, tz]` in Pa.
     pub traction_pa: [f64; 3],
+}
+
+/// Spatially varying or normal-following traction distribution law for [`SurfaceTractionField`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum TractionFieldKind {
+    /// Uniform normal pressure `p` (Pa) acting inward along `-n_hat(x_q)`.
+    UniformNormal {
+        /// Pressure magnitude in Pa (positive acts into the solid along `-n_hat`).
+        pressure_pa: f64,
+    },
+    /// Hydrostatic normal pressure `p(x_q) = p0_pa + rho * g . (x_q - ref_point_m)` acting along
+    /// `-n_hat(x_q)`.
+    Hydrostatic {
+        /// Pressure at `ref_point_m` in Pa.
+        p0_pa: f64,
+        /// Free-surface / reference point `[x, y, z]` in meters.
+        ref_point_m: [f64; 3],
+        /// Fluid mass density in `kg/m^3` (`>= 0`).
+        fluid_density_kg_m3: f64,
+        /// Gravitational acceleration vector `[gx, gy, gz]` in `m/s^2`.
+        gravity_m_s2: [f64; 3],
+        /// When `true`, clamps `p(x_q)` to `>= 0` (compression-only).
+        compressive_only: bool,
+    },
+    /// Nodal traction vectors `[tx, ty, tz]` (Pa) interpolated over each face via shape functions
+    /// (unmapped nodes default to zero traction).
+    Spatial {
+        /// Map from mesh node index to traction vector `[tx, ty, tz]` in Pa.
+        nodal_traction_pa: BTreeMap<usize, [f64; 3]>,
+    },
+}
+
+/// Normal-following or spatially varying surface traction field integrated over boundary corner
+/// triangles.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceTractionField {
+    /// Corner triangles `[n0, n1, n2]` on the loaded surface (`Tet10` midsides resolved from the
+    /// mesh); outward normal follows `(p1 - p0) x (p2 - p0)`.
+    pub triangles: Vec<[usize; 3]>,
+    /// Traction field law evaluated at surface quadrature points.
+    pub field: TractionFieldKind,
 }
 
 /// Prescribed nodal temperature boundary condition.
