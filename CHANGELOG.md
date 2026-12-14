@@ -7,6 +7,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-14
+
+### Added
+
+- `StaticSolidProblem`, `solve_static_solid`, and `check_tet_constraints` solve tetrahedral static models with rotated local supports, Winkler elastic foundations, linear MPCs, 6-DOF pilot nodes, and surface traction fields.
+- `tri3_surface_quadrature` and `tri6_surface_quadrature` provide surface quadrature rules alongside consistent gravity, rotational body, torque, bearing, and RBE remote-force load builders.
+
 ## [0.6.1] - 2026-12-10
 
 ### Added
@@ -70,6 +77,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `workspace`: initial pure-Rust 3D structural FEA workspace (`femr-core`, `femr-elements`, `femr-solver`, `femr-design`, `femr`).
 
-[Unreleased]: https://github.com/ml-rust/femr/compare/v0.6.1...HEAD
+[Unreleased]: https://github.com/ml-rust/femr/compare/v0.6.2...HEAD
+[0.6.2]: https://github.com/ml-rust/femr/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/ml-rust/femr/compare/v0.6.0...v0.6.1
 [0.2.0]: https://github.com/ml-rust/femr/releases/tag/v0.2.0
