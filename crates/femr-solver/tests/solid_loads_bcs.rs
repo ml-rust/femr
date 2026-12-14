@@ -1,4 +1,4 @@
-//! Verification gates for Unit F1.1: local-frame supports (roller, symmetry, cylindrical pin),
+//! Verification gates for local-frame supports (roller, symmetry, cylindrical pin),
 //! shared-edge SVD restraint checks, Winkler elastic foundations, hydrostatic and normal pressure
 //! fields, consistent torque and bearing loads, gravity/rotational body loads, and RBE2/RBE3
 //! multipoint constraints.

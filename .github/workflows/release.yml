@@ -64,21 +64,42 @@ jobs:
           set -euo pipefail
           VERSION="${{ needs.validate-version.outputs.version }}"
 
+          index_path() {
+            local lower
+            lower=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+            local len=${#lower}
+            case "$len" in
+              1) printf '1/%s' "$lower" ;;
+              2) printf '2/%s' "$lower" ;;
+              3) printf '3/%s/%s' "${lower:0:1}" "$lower" ;;
+              *) printf '%s/%s/%s' "${lower:0:2}" "${lower:2:2}" "$lower" ;;
+            esac
+          }
+
           is_published() {
             curl -sf \
               -H "User-Agent: femr-ci (github.com/ml-rust/femr)" \
               "https://crates.io/api/v1/crates/$1/$2" > /dev/null 2>&1
           }
 
+          in_index() {
+            local path
+            path=$(index_path "$1")
+            curl -sf "https://index.crates.io/${path}" \
+              | jq -e --arg v "$2" 'select(.vers == $v)' > /dev/null 2>&1
+          }
+
           wait_indexed() {
             local crate="$1"
-            for i in $(seq 1 30); do
-              if is_published "$crate" "$VERSION"; then
+            echo "Waiting for $crate@$VERSION in the crates.io index..."
+            for i in $(seq 1 60); do
+              if in_index "$crate" "$VERSION"; then
+                echo "$crate@$VERSION is in the index"
                 return 0
               fi
-              sleep 5
+              sleep 10
             done
-            echo "::error::Timed out waiting for $crate@$VERSION on crates.io"
+            echo "::error::Timed out waiting for $crate@$VERSION in crates.io index"
             exit 1
           }
 
@@ -86,6 +107,7 @@ jobs:
             local crate="$1"
             if is_published "$crate" "$VERSION"; then
               echo "$crate@$VERSION already published, skipping"
+              wait_indexed "$crate"
             else
               echo "Publishing $crate@$VERSION..."
               cargo publish -p "$crate" --allow-dirty
